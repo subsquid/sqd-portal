@@ -23,7 +23,10 @@ const FIRST_COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum NoWorker {
+    /// No worker holds the chunk.
     AllUnavailable,
+    /// Every holder runs its query limit. A query place frees when one of them ends.
+    Busy,
     Backoff(Instant),
 }
 
@@ -103,7 +106,7 @@ impl WorkersPool {
         metrics::report_worker_picked(&worker, &format!("{:?}", best_priority.0));
 
         match best_priority.0 {
-            PriorityGroup::Unavailable => Err(NoWorker::AllUnavailable),
+            PriorityGroup::Unavailable => Err(NoWorker::Busy),
             PriorityGroup::Best | PriorityGroup::Cooldown => {
                 self.lease(worker);
                 Ok(worker)
@@ -351,7 +354,7 @@ mod tests {
 
         let picked = pool.pick([worker]);
 
-        assert!(matches!(picked, Err(NoWorker::AllUnavailable)));
+        assert!(matches!(picked, Err(NoWorker::Busy)));
     }
 
     #[tokio::test(start_paused = true)]
