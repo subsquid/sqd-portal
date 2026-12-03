@@ -569,9 +569,12 @@ pub fn aged_ends(state: &str) -> u64 {
         .get()
 }
 
-/// Count a capacity-based stream refusal.
+/// Count a capacity-based stream refusal, here without a key, and on the
+/// refused request's usage record with one: the one place both happen, so every
+/// refusal this scrape counts is also attributed where usage is measured.
 pub fn report_stream_refused(reason: RefusalReason) {
     REFUSED_STREAMS.get_or_create(&refusal_labels(reason)).inc();
+    crate::auth::usage_work::refused(reason.as_str());
 }
 
 fn refusal_labels(reason: RefusalReason) -> Labels {

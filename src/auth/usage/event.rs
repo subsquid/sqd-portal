@@ -7,10 +7,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::http::{header, HeaderMap};
+use axum::http::{header, response::Parts, HeaderMap};
 use serde::Serialize;
 
-use crate::endpoints::stream::DataSource;
+use crate::{endpoints::stream::DataSource, types::ErrorCode};
 
 /// How the bytes on the wire were encoded. Kept as a label rather than
 /// normalized away because logical size is estimated at read time from
@@ -70,6 +70,9 @@ pub enum Status {
 /// still running — which on this product is most of the bytes. The sum over a
 /// (key, endpoint, encoding) group *is* the total for that group.
 ///
+/// The work counts and waits are deltas on the same terms, so their sums over
+/// a group are that group's totals too. They are counted, never billed.
+///
 /// Deliberately absent: any stream or request identifier (nothing needs to
 /// re-assemble one response, and one would be a join key nobody asked for),
 /// `blocks` (only some routes know it, and a zero would conflate "none" with
@@ -95,6 +98,19 @@ pub struct UsageEvent {
     /// mixes sources (INV-13), so every record of it carries the same one. Absent
     /// on a response refused before routing chose a layer.
     pub data_source: Option<DataSource>,
+    /// The response's HTTP status, on every record of it. Never zero, so a
+    /// stored zero marks a portal that predates the field.
+    pub http_status: u16,
+    /// The wire error code of an error response (ADR-011), on every record of
+    /// it; absent on a success.
+    pub error_code: Option<&'static str>,
+    /// Why the portal turned the stream away for capacity, under the reason
+    /// `streams_refused` counts it with: `task_limit`, `bandwidth`,
+    /// `workers_paused`, `workers_rate_limited`, or one a later build adds.
+    /// Only on the record that ends the response, so each refused request is
+    /// counted once. A refusal before the first byte is a 529; one mid-stream
+    /// ends a response that had already started.
+    pub refusal: Option<&'static str>,
     /// Encoded body bytes, as yielded to the transport. Excludes headers and
     /// HTTP framing (see [`super::tap`] for what that means for accuracy).
     pub wire_bytes: u64,
@@ -106,6 +122,72 @@ pub struct UsageEvent {
     /// self-contained rate observation.
     pub duration_ms: u64,
     pub status: Status,
+    #[serde(flatten)]
+    pub work: WorkDelta,
+}
+
+/// The work behind one record, and where its time went. Every field is a delta
+/// over the record's window, like `wire_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct WorkDelta {
+    /// Chunk queries sent to workers: first attempts, retries and hedges alike.
+    /// Each chunk served took one query that succeeded, so `queries_sent -
+    /// chunks_downloaded` is roughly the attempts spent on retries, hedges and
+    /// failures.
+    pub queries_sent: u64,
+    /// Chunk results handed to the response, as the "Stream finished" line
+    /// counts them.
+    pub chunks_downloaded: u64,
+    /// Time the stream paused because every worker holding a chunk asked it to
+    /// back off, as the "Stream finished" line counts it (`throttled_for`).
+    pub throttled_ms: u64,
+    /// From the request reaching the tap to the response head: for a stream,
+    /// admission and its first chunk. Only on a response's first record, and
+    /// zero on every later one, so it sums per response like the rest.
+    pub first_byte_ms: u64,
+    /// Time the body was polled and had nothing ready: waiting on workers or
+    /// the real-time source, encoding included.
+    pub waited_for_source_ms: u64,
+    /// Time a frame the body had yielded waited for the transport to ask for
+    /// the next one: the client, or the network to it, not reading.
+    pub waited_for_client_ms: u64,
+}
+
+/// What a response's head fixes for every record of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Head {
+    pub encoding: Encoding,
+    /// Read once, like the encoding: a response is served by one source
+    /// (INV-13), chosen before its first byte.
+    pub data_source: Option<DataSource>,
+    pub http_status: u16,
+    pub error_code: Option<&'static str>,
+}
+
+impl Head {
+    pub fn of(parts: &Parts) -> Self {
+        Self {
+            encoding: Encoding::of(&parts.headers),
+            data_source: DataSource::of(&parts.extensions, &parts.headers),
+            http_status: parts.status.as_u16(),
+            // Only errors carry the taxonomy, as on the HTTP metrics: a
+            // success is not one whatever a handler tagged it with.
+            error_code: (parts.status.is_client_error() || parts.status.is_server_error())
+                .then(|| parts.extensions.get::<ErrorCode>())
+                .flatten()
+                .map(|code| code.as_str()),
+        }
+    }
+}
+
+/// What one record measured, beyond what the head fixed.
+#[derive(Debug, Clone, Copy)]
+pub struct Measured {
+    pub wire_bytes: u64,
+    pub window: Window,
+    pub status: Status,
+    pub refusal: Option<&'static str>,
+    pub work: WorkDelta,
 }
 
 /// Cap on the two claims that travel as free text. Both are system-controlled —
@@ -125,26 +207,23 @@ pub(super) fn capped(value: &str) -> String {
 }
 
 impl UsageEvent {
-    pub fn new(
-        attribution: &super::Attribution,
-        encoding: Encoding,
-        data_source: Option<DataSource>,
-        wire_bytes: u64,
-        window: Window,
-        status: Status,
-    ) -> Self {
+    pub fn new(attribution: &super::Attribution, head: Head, measured: Measured) -> Self {
         Self {
             event_id: uuid::Uuid::new_v4().to_string(),
             key_id: attribution.key_id().to_owned(),
             organization_id: attribution.organization_id().map(capped),
             dataset: attribution.dataset().map(capped),
             endpoint: attribution.endpoint().to_owned(),
-            encoding,
-            data_source,
-            wire_bytes,
-            started_at: window.started_at,
-            duration_ms: window.duration.as_millis() as u64,
-            status,
+            encoding: head.encoding,
+            data_source: head.data_source,
+            http_status: head.http_status,
+            error_code: head.error_code,
+            refusal: measured.refusal,
+            wire_bytes: measured.wire_bytes,
+            started_at: measured.window.started_at,
+            duration_ms: measured.window.duration.as_millis() as u64,
+            status: measured.status,
+            work: measured.work,
         }
     }
 }
@@ -225,11 +304,22 @@ mod tests {
             dataset: Some("ethereum-mainnet".to_owned()),
             endpoint: "/stream".to_owned(),
             encoding: Encoding::Zstd,
-            data_source: Some(DataSource::RealTime),
+            data_source: Some(DataSource::Network),
+            http_status: 529,
+            error_code: Some("overloaded"),
+            refusal: Some("bandwidth"),
             wire_bytes: 4096,
             started_at: 1_800_000_000.5,
             duration_ms: 30_000,
-            status: Status::Open,
+            status: Status::Completed,
+            work: WorkDelta {
+                queries_sent: 17,
+                chunks_downloaded: 12,
+                throttled_ms: 250,
+                first_byte_ms: 1_500,
+                waited_for_source_ms: 9_000,
+                waited_for_client_ms: 300,
+            },
         };
 
         assert_eq!(
@@ -241,11 +331,20 @@ mod tests {
                 "dataset": "ethereum-mainnet",
                 "endpoint": "/stream",
                 "encoding": "zstd",
-                "data_source": "real_time",
+                "data_source": "network",
+                "http_status": 529,
+                "error_code": "overloaded",
+                "refusal": "bandwidth",
                 "wire_bytes": 4096,
                 "started_at": 1_800_000_000.5,
                 "duration_ms": 30_000,
-                "status": "open",
+                "status": "completed",
+                "queries_sent": 17,
+                "chunks_downloaded": 12,
+                "throttled_ms": 250,
+                "first_byte_ms": 1_500,
+                "waited_for_source_ms": 9_000,
+                "waited_for_client_ms": 300,
             })
         );
     }
@@ -262,16 +361,22 @@ mod tests {
             endpoint: "/sql/query".to_owned(),
             encoding: Encoding::Identity,
             data_source: None,
+            http_status: 200,
+            error_code: None,
+            refusal: None,
             wire_bytes: 0,
             started_at: 0.0,
             duration_ms: 0,
             status: Status::Completed,
+            work: WorkDelta::default(),
         };
 
         let json = serde_json::to_value(&event).unwrap();
         assert!(json["organization_id"].is_null());
         assert!(json["dataset"].is_null());
         assert!(json["data_source"].is_null());
+        assert!(json["error_code"].is_null());
+        assert!(json["refusal"].is_null());
     }
 
     /// Armor rather than a live bound: neither claim is client-supplied, so this
@@ -304,14 +409,22 @@ mod tests {
 
         let event = UsageEvent::new(
             &attribution,
-            Encoding::Identity,
-            None,
-            0,
-            Window {
-                started_at: 0.0,
-                duration: Duration::default(),
+            Head {
+                encoding: Encoding::Identity,
+                data_source: None,
+                http_status: 200,
+                error_code: None,
             },
-            Status::Completed,
+            Measured {
+                wire_bytes: 0,
+                window: Window {
+                    started_at: 0.0,
+                    duration: Duration::default(),
+                },
+                status: Status::Completed,
+                refusal: None,
+                work: WorkDelta::default(),
+            },
         );
 
         for claim in [&event.organization_id, &event.dataset] {

@@ -12,6 +12,7 @@ use tower_http::request_id::RequestId;
 use tracing::Instrument;
 
 use crate::{
+    auth::usage_work,
     endpoints::stream::DataSource,
     metrics,
     network::NetworkClient,
@@ -71,16 +72,19 @@ impl StreamStats {
 
     pub fn query_sent(&mut self) {
         self.queries_sent += 1;
+        usage_work::query_sent();
     }
 
     pub fn sent_response_chunk(&mut self, blocks: u64, bytes: usize) {
         self.chunks_downloaded += 1;
+        usage_work::chunk_downloaded();
         self.response_blocks += blocks;
         self.response_bytes += bytes as u64;
     }
 
     pub fn throttled(&mut self, duration: Duration) {
         self.throttled_for += duration;
+        usage_work::throttled(duration);
     }
 
     pub fn observe_chunk_parts(&mut self, parts: usize) {
