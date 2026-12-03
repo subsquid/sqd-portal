@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use prometheus_client::metrics::gauge::Gauge;
 use tokio::time::Instant;
 
 use crate::{
@@ -24,117 +25,190 @@ use crate::{
 /// one large result does not collapse the window at each poll.
 const SHRINK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Result bytes that all streams of the pod hold.
+/// Result bytes that all streams of the pod hold, and the bytes that adaptive
+/// streams reserve for their queries in flight. Each total is one atomic, and
+/// its metric reads that same atomic.
 pub struct PodBuffers {
-    bytes: AtomicU64,
+    bytes: Gauge,
+    reserved: Gauge,
     /// Zero: no budget.
     budget: u64,
-    publish: bool,
 }
 
 impl PodBuffers {
-    /// The pod meter. It publishes the `stream_buffered_bytes` gauge.
+    /// A meter with its own totals.
     pub fn new(budget: u64) -> Self {
         Self {
-            bytes: AtomicU64::new(0),
+            bytes: Gauge::default(),
+            reserved: Gauge::default(),
             budget,
-            publish: true,
         }
     }
 
-    /// A meter with no budget that publishes nothing, for a controller outside a pod.
-    pub fn unmetered() -> Self {
+    /// The pod meter: the `stream_buffered_bytes` and `stream_reserved_bytes`
+    /// metrics read its totals.
+    pub fn published(budget: u64) -> Self {
         Self {
-            bytes: AtomicU64::new(0),
-            budget: 0,
-            publish: false,
+            bytes: metrics::BUFFERED_BYTES.clone(),
+            reserved: metrics::RESERVED_BYTES.clone(),
+            budget,
         }
+    }
+
+    /// A meter with no budget, for a controller outside a pod.
+    pub fn unmetered() -> Self {
+        Self::new(0)
     }
 
     pub fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+        self.bytes.get().max(0) as u64
+    }
+
+    pub fn reserved(&self) -> u64 {
+        self.reserved.get().max(0) as u64
     }
 
     pub fn over_budget(&self) -> bool {
-        self.budget > 0 && self.bytes() > self.budget
+        self.budget > 0 && self.committed() > self.budget
     }
 
-    /// Charges a result that arrived and that the stream has not polled yet.
-    /// A stalled client does not poll, so without this its results are not seen.
-    pub fn landed(self: &Arc<Self>, bytes: u64) -> LandedBytes {
-        self.charge(0, bytes);
-        LandedBytes {
-            pod: self.clone(),
-            bytes,
+    /// Whether `extra` more bytes keep the pod within its budget.
+    pub fn fits(&self, extra: u64) -> bool {
+        self.budget == 0 || self.committed() + extra <= self.budget
+    }
+
+    fn committed(&self) -> u64 {
+        self.bytes() + self.reserved()
+    }
+}
+
+fn move_total(gauge: &Gauge, from: u64, to: u64) {
+    gauge.inc_by(to as i64 - from as i64);
+}
+
+/// The bytes of one stream, shared with its query tasks.
+struct StreamCharge {
+    pod: Arc<PodBuffers>,
+    /// Results in the window.
+    held: AtomicU64,
+    /// Results in finished query tasks that the stream has not polled yet.
+    landed: AtomicU64,
+    landed_results: AtomicUsize,
+    reserved: AtomicU64,
+    /// What one query in flight reserves.
+    slot_estimate: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl StreamCharge {
+    fn note_peak(&self) {
+        let total = self.held.load(Ordering::Relaxed) + self.landed.load(Ordering::Relaxed);
+        self.peak.fetch_max(total, Ordering::Relaxed);
+    }
+
+    /// A query landed, so its reservation becomes real bytes.
+    fn release_one_reservation(&self) {
+        let estimate = self.slot_estimate.load(Ordering::Relaxed);
+        let released =
+            self.reserved
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                    Some(reserved.saturating_sub(estimate))
+                });
+        if let Ok(old) = released {
+            move_total(&self.pod.reserved, old, old.saturating_sub(estimate));
         }
     }
-
-    fn charge(&self, from: u64, to: u64) {
-        let total = if to >= from {
-            self.bytes.fetch_add(to - from, Ordering::Relaxed) + (to - from)
-        } else {
-            self.bytes.fetch_sub(from - to, Ordering::Relaxed) - (from - to)
-        };
-        if self.publish {
-            metrics::BUFFERED_BYTES.set(total as i64);
-        }
-    }
 }
 
-/// A result in a finished query task. Its charge returns when the stream takes
-/// the result, or when the task output is dropped.
-pub struct LandedBytes {
-    pod: Arc<PodBuffers>,
-    bytes: u64,
-}
-
-impl Drop for LandedBytes {
-    fn drop(&mut self) {
-        self.pod.charge(self.bytes, 0);
-    }
-}
-
-/// The result bytes that one stream holds, charged to its pod.
-pub struct StreamBytes {
-    pod: Arc<PodBuffers>,
-    held: u64,
-    peak: u64,
-}
+/// The result bytes that one stream holds or reserves, charged to its pod.
+pub struct StreamBytes(Arc<StreamCharge>);
 
 impl StreamBytes {
     pub fn new(pod: Arc<PodBuffers>) -> Self {
-        Self {
+        Self(Arc::new(StreamCharge {
             pod,
-            held: 0,
-            peak: 0,
-        }
+            held: AtomicU64::new(0),
+            landed: AtomicU64::new(0),
+            landed_results: AtomicUsize::new(0),
+            reserved: AtomicU64::new(0),
+            slot_estimate: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        }))
     }
 
-    pub fn set(&mut self, bytes: u64) {
-        if bytes == self.held {
-            return;
-        }
-        self.pod.charge(self.held, bytes);
-        self.held = bytes;
-        self.peak = self.peak.max(bytes);
+    /// Sets the bytes of the results in the window.
+    pub fn set(&self, bytes: u64) {
+        let old = self.0.held.swap(bytes, Ordering::Relaxed);
+        move_total(&self.0.pod.bytes, old, bytes);
+        self.0.note_peak();
+    }
+
+    /// Reserves `estimate` bytes for each of `slots` queries in flight.
+    pub fn reserve(&self, slots: usize, estimate: u64) {
+        self.0.slot_estimate.store(estimate, Ordering::Relaxed);
+        let bytes = slots as u64 * estimate;
+        let old = self.0.reserved.swap(bytes, Ordering::Relaxed);
+        move_total(&self.0.pod.reserved, old, bytes);
     }
 
     pub fn held(&self) -> u64 {
-        self.held
+        self.0.held.load(Ordering::Relaxed)
     }
 
+    /// The peak of the window bytes plus the landed bytes.
     pub fn peak(&self) -> u64 {
-        self.peak
+        self.0.peak.load(Ordering::Relaxed)
+    }
+
+    pub fn landed_results(&self) -> usize {
+        self.0.landed_results.load(Ordering::Relaxed)
     }
 
     pub fn pod(&self) -> &Arc<PodBuffers> {
-        &self.pod
+        &self.0.pod
+    }
+
+    /// What a query task uses to charge its result when it lands.
+    pub fn lander(&self) -> ResultLander {
+        ResultLander(self.0.clone())
     }
 }
 
 impl Drop for StreamBytes {
     fn drop(&mut self) {
         self.set(0);
+        self.reserve(0, 0);
+    }
+}
+
+pub struct ResultLander(Arc<StreamCharge>);
+
+impl ResultLander {
+    /// Charges a result that arrived and that the stream has not polled yet.
+    /// A stalled client does not poll, so without this its results are not seen.
+    pub fn land(self, bytes: u64) -> LandedBytes {
+        let charge = self.0;
+        charge.landed.fetch_add(bytes, Ordering::Relaxed);
+        charge.landed_results.fetch_add(1, Ordering::Relaxed);
+        move_total(&charge.pod.bytes, 0, bytes);
+        charge.note_peak();
+        charge.release_one_reservation();
+        LandedBytes { charge, bytes }
+    }
+}
+
+/// A result in a finished query task. Its charge returns when the stream takes
+/// the result, or when the task output is dropped.
+pub struct LandedBytes {
+    charge: Arc<StreamCharge>,
+    bytes: u64,
+}
+
+impl Drop for LandedBytes {
+    fn drop(&mut self) {
+        self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.charge.landed_results.fetch_sub(1, Ordering::Relaxed);
+        move_total(&self.charge.pod.bytes, self.bytes, 0);
     }
 }
 
@@ -300,8 +374,8 @@ mod tests {
     #[test]
     fn stream_bytes_charge_the_pod_and_return_on_drop() {
         let pod = Arc::new(PodBuffers::new(100));
-        let mut a = StreamBytes::new(pod.clone());
-        let mut b = StreamBytes::new(pod.clone());
+        let a = StreamBytes::new(pod.clone());
+        let b = StreamBytes::new(pod.clone());
 
         a.set(80);
         b.set(30);
@@ -319,20 +393,62 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_result_is_charged_until_it_is_dropped() {
+    fn reservations_of_several_streams_count_against_the_pod() {
+        let pod = Arc::new(PodBuffers::new(100));
+        let a = StreamBytes::new(pod.clone());
+        let b = StreamBytes::new(pod.clone());
+
+        a.reserve(4, 10);
+        assert!(pod.fits(60));
+        b.reserve(4, 10);
+        assert!(!pod.fits(30), "the reservations of both streams count");
+
+        drop(a);
+        drop(b);
+        assert_eq!(pod.reserved(), 0);
+    }
+
+    #[test]
+    fn a_landed_result_replaces_its_reservation_until_it_is_dropped() {
         let pod = Arc::new(PodBuffers::new(0));
-        let landed = pod.landed(40);
+        let stream = StreamBytes::new(pod.clone());
+        stream.reserve(2, 50);
+
+        let landed = stream.lander().land(40);
         assert_eq!(pod.bytes(), 40);
+        assert_eq!(
+            pod.reserved(),
+            50,
+            "one of the two reservations is released"
+        );
+        assert_eq!(stream.landed_results(), 1);
+
         drop(landed);
         assert_eq!(pod.bytes(), 0);
+        assert_eq!(stream.landed_results(), 0);
+    }
+
+    #[test]
+    fn the_peak_includes_results_that_landed_while_the_stream_was_not_polled() {
+        let pod = Arc::new(PodBuffers::new(0));
+        let stream = StreamBytes::new(pod.clone());
+        stream.set(10);
+
+        let first = stream.lander().land(30);
+        let second = stream.lander().land(30);
+        assert_eq!(stream.peak(), 70);
+
+        drop((first, second));
+        assert_eq!(stream.peak(), 70);
     }
 
     #[test]
     fn a_pod_with_no_budget_is_never_over_it() {
         let pod = Arc::new(PodBuffers::unmetered());
-        let mut stream = StreamBytes::new(pod.clone());
-        stream.set(u64::MAX / 2);
+        let stream = StreamBytes::new(pod.clone());
+        stream.set(u64::MAX / 4);
         assert!(!pod.over_budget());
+        assert!(pod.fits(u64::MAX / 4));
     }
 
     #[test]

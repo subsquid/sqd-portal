@@ -249,6 +249,7 @@ lazy_static::lazy_static! {
         Family::new_with_constructor(|| Histogram::new(exponential_buckets(1., 3.0, 20)));
     pub static ref STREAM_THROTTLED_RATIO: Histogram = Histogram::new(iter::empty());
     pub static ref BUFFERED_BYTES: Gauge = Default::default();
+    pub static ref RESERVED_BYTES: Gauge = Default::default();
     static ref STREAM_PEAK_BUFFERED_BYTES: Family<Labels, Histogram> =
         Family::new_with_constructor(|| Histogram::new(exponential_buckets(65536., 2.0, 16)));
     static ref STREAM_PEAK_WINDOW: Histogram = Histogram::new(buckets(1., 12));
@@ -944,8 +945,13 @@ pub fn register_metrics(registry: &mut Registry) {
 
     registry.register(
         "stream_buffered_bytes",
-        "Result bytes that all streams hold in their windows",
+        "Result bytes that all streams hold, in their windows or in finished query tasks",
         BUFFERED_BYTES.clone(),
+    );
+    registry.register(
+        "stream_reserved_bytes",
+        "Estimated result bytes that adaptive streams reserve for their queries in flight",
+        RESERVED_BYTES.clone(),
     );
     registry.register(
         "stream_peak_buffered_bytes",

@@ -156,7 +156,9 @@ impl TaskManager {
             next_stream_index: AtomicU32::new(0),
             bandwidth_utilization_threshold: config.congestion.headroom_threshold,
             priority_stride: config.congestion.priority_stride,
-            pod_buffers: Arc::new(PodBuffers::new(config.adaptive_window.pod_budget_bytes)),
+            pod_buffers: Arc::new(PodBuffers::published(
+                config.adaptive_window.pod_budget_bytes,
+            )),
             dataset_streams: DatasetStreams::default(),
         }
     }
