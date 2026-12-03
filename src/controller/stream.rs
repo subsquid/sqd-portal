@@ -59,6 +59,9 @@ use crate::{
 };
 
 const MAX_IDLE_TIME: Duration = Duration::from_millis(1000);
+/// How long a slot waits for a busy holder to free a query place before the stream gives up.
+const BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct StreamController<N: StreamingNetwork = NetworkClient> {
     request: StreamRequest,
@@ -118,6 +121,9 @@ enum RequestState {
     /// It's known how long to wait until the workers will become available.
     /// If this is the first slot, it may be worth to wait.
     Paused(PausedState),
+    /// Every holder runs its query limit. Retried at short intervals, and
+    /// done with `Unavailable` after `BUSY_MAX_WAIT`.
+    Busy(BusyState),
     /// Workers are allocated and queries to some of them are running. Waiting for the results.
     Pending(PendingRequests),
     /// We've got a successful result from one of the workers but it didn't cover the whole chunk
@@ -130,6 +136,20 @@ enum RequestState {
 struct PausedState {
     until: Instant,
     timeout: Pin<Box<tokio::time::Sleep>>,
+}
+
+struct BusyState {
+    since: Instant,
+    retry: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl BusyState {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            retry: Box::pin(tokio::time::sleep(BUSY_RETRY_INTERVAL)),
+        }
+    }
 }
 
 struct PendingRequests {
@@ -421,13 +441,23 @@ impl<N: StreamingNetwork> StreamController<N> {
     }
 
     fn poll_deferred_slot(&mut self, slot: &mut Slot, ctx: &mut Context<'_>) -> UpdateStatus {
-        match &mut slot.state {
-            RequestState::NoWorkers => {}
+        let busy_since = match &mut slot.state {
+            RequestState::NoWorkers => None,
             RequestState::Paused(state) => match state.timeout.as_mut().poll_unpin(ctx) {
                 Poll::Pending => return UpdateStatus::NotUpdated,
-                Poll::Ready(_) => {}
+                Poll::Ready(_) => None,
+            },
+            RequestState::Busy(state) => match state.retry.as_mut().poll_unpin(ctx) {
+                Poll::Pending => return UpdateStatus::NotUpdated,
+                Poll::Ready(_) => Some(state.since),
             },
             _ => return UpdateStatus::NotUpdated,
+        };
+
+        let waited_too_long = busy_since.is_some_and(|since| since.elapsed() >= BUSY_MAX_WAIT);
+        if waited_too_long {
+            slot.state = RequestState::Done(Err(RequestError::Unavailable));
+            return UpdateStatus::Updated;
         }
 
         let reservation = self.slot_reservation();
@@ -437,10 +467,14 @@ impl<N: StreamingNetwork> StreamController<N> {
                 UpdateStatus::Updated
             }
             Err(err) => {
-                let (s, e) = *err;
+                let (mut s, e) = *err;
+                // The wait limit counts from the first refusal, not from this retry.
+                if let (Some(since), RequestState::Busy(state)) = (busy_since, &mut s.state) {
+                    state.since = since;
+                }
                 *slot = s;
                 self.last_error = Some(e.to_string());
-                if matches!(slot.state, RequestState::NoWorkers) {
+                if matches!(slot.state, RequestState::NoWorkers | RequestState::Busy(_)) {
                     UpdateStatus::NotUpdated
                 } else {
                     UpdateStatus::Updated
@@ -745,8 +779,8 @@ impl<N: StreamingNetwork> StreamController<N> {
                 self.buffer.push_front(chunk_slot);
                 return Poll::Pending;
             }
-            RequestState::Pending(_) => {
-                // The query is still running, keep waiting
+            RequestState::Pending(_) | RequestState::Busy(_) => {
+                // The query is still running, or waits for a free worker
                 chunk_slot.active = Some(slot);
                 self.buffer.push_front(chunk_slot);
                 return Poll::Pending;
@@ -926,7 +960,7 @@ impl<N: StreamingNetwork> StreamController<N> {
                 }
                 Err(err) => {
                     let (slot, e) = *err;
-                    if !matches!(e, SendQueryError::NoWorkers) {
+                    if !matches!(e, SendQueryError::NoWorkers | SendQueryError::Busy) {
                         tracing::debug!("Couldn't schedule request: {e:?}");
                     }
                     if self.buffer.len() == 0 {
@@ -937,19 +971,17 @@ impl<N: StreamingNetwork> StreamController<N> {
                             .observe_chunk_parts(chunk_slot.stored_result_count());
                         self.buffer.push_back(chunk_slot);
                         // The pushed slot now owns this chunk. If the stream survives
-                        // (`pop_response` keeps slots paused for less than MAX_IDLE_TIME
-                        // alive), the slot is retried in place by `poll_deferred_slot`.
+                        // (`pop_response` keeps busy slots and slots paused for less than
+                        // MAX_IDLE_TIME alive), the slot is retried in place by
+                        // `poll_deferred_slot`.
                         // Re-queueing the chunk into `next_chunk` as well would schedule
                         // a second slot for the same chunk once the backoff expires,
                         // duplicating the chunk's data in the response.
                         self.next_chunk = self.get_next_chunk(&chunk);
                     } else {
+                        // A busy holder only stops the fill. The window keeps its size, so an
+                        // adaptive stream never fills fewer slots than a fixed stream.
                         self.next_chunk = Some(chunk);
-                        if let (SendQueryError::NoWorkers, Some(window)) =
-                            (&e, self.window.as_mut())
-                        {
-                            window.cap_at(self.buffer.len());
-                        }
                     }
                     self.last_error = Some(e.to_string());
                     break;
@@ -1152,6 +1184,14 @@ impl<N: StreamingNetwork> StreamController<N> {
                 };
                 Err(Box::new((slot, err)))
             }
+            Err(err @ SendQueryError::Busy) => {
+                let mut slot = Slot {
+                    data_range,
+                    state: RequestState::Busy(BusyState::new(Instant::now())),
+                };
+                self.poll_slot(&mut slot, ctx);
+                Err(Box::new((slot, err)))
+            }
             Err(err @ SendQueryError::Backoff(until)) => {
                 let mut slot = Slot {
                     data_range,
@@ -1183,6 +1223,7 @@ impl<N: StreamingNetwork> StreamController<N> {
                 Err(e) => {
                     return Err(match e {
                         NoWorker::AllUnavailable => SendQueryError::NoWorkers,
+                        NoWorker::Busy => SendQueryError::Busy,
                         NoWorker::Backoff(until) => SendQueryError::Backoff(until),
                     });
                 }
@@ -1275,6 +1316,7 @@ impl RequestState {
             RequestState::Partial(_) => '+',
             RequestState::NoWorkers => '?',
             RequestState::Paused(_) => 'z',
+            RequestState::Busy(_) => 'b',
             RequestState::Done(Ok(_)) => '#',
             RequestState::Done(Err(_)) => '!',
         }
@@ -1547,7 +1589,10 @@ fn short_code(result: &RequestState) -> &'static str {
         RequestState::Done(Err(RequestError::NoData)) => "no_data",
         RequestState::Done(Err(e)) => e.code().map_or("-", ErrorCode::as_str),
         RequestState::Partial(_) => "partial",
-        RequestState::Pending(_) | RequestState::Paused(_) | RequestState::NoWorkers => "-",
+        RequestState::Pending(_)
+        | RequestState::Paused(_)
+        | RequestState::Busy(_)
+        | RequestState::NoWorkers => "-",
     }
 }
 
@@ -1920,6 +1965,8 @@ mod tests {
         LongBackoff,
         /// No workers at all: the stream gives up with `Unavailable`.
         Unavailable,
+        /// Every holder runs its query limit: the slot waits up to `BUSY_MAX_WAIT`.
+        Busy,
     }
 
     /// Scripted outcome of one worker query.
@@ -2043,6 +2090,7 @@ mod tests {
                     Instant::now() + MAX_IDLE_TIME + Duration::from_secs(1),
                 )),
                 FindWorkerEvent::Unavailable => Err(NoWorker::AllUnavailable),
+                FindWorkerEvent::Busy => Err(NoWorker::Busy),
             }
         }
 
@@ -2220,6 +2268,7 @@ mod tests {
             3 => (10u64..=300).prop_map(FindWorkerEvent::ShortBackoff),
             1 => Just(FindWorkerEvent::LongBackoff),
             1 => Just(FindWorkerEvent::Unavailable),
+            1 => Just(FindWorkerEvent::Busy),
         ];
         let query_event = prop_oneof![
             4 => Just(QueryEvent::Full),
@@ -3147,6 +3196,69 @@ mod tests {
         let data = controller.next().await.unwrap().unwrap();
         assert_eq!(data, b"100:199".to_vec());
         assert!(controller.next().await.is_none());
+    }
+
+    /// While every holder runs its query limit, the stream waits and gets the
+    /// chunk when a place frees. It does not fail at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_waits_for_a_busy_holder() {
+        let mut scenario = adaptive_scenario(1, 1, u64::MAX);
+        scenario.window.adaptive = None;
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            vec![FindWorkerEvent::Busy; 10],
+            vec![QueryEvent::Full],
+        );
+        let mut controller =
+            StreamController::new(scenario.request(&scenario.streams[0], 0), network, 0, 1)
+                .unwrap();
+
+        let data = controller.next().await.unwrap().unwrap();
+
+        assert_eq!(data, b"100:199".to_vec());
+        assert!(controller.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_holder_does_not_shrink_the_adaptive_window() {
+        let scenario = adaptive_scenario(40, 10, u64::MAX);
+        // Each slot leases 2 workers (1 + retries), so the fill stops at the 4th slot.
+        let mut leases = vec![FindWorkerEvent::Lease; 6];
+        leases.push(FindWorkerEvent::Busy);
+        let network = ScriptedNetwork::new(scenario.build_chunks(), leases, Vec::new());
+        let mut controller =
+            StreamController::new(scenario.request(&scenario.streams[0], 0), network, 0, 1)
+                .unwrap();
+
+        controller.next().await.unwrap().unwrap();
+
+        let size = controller.window.as_ref().unwrap().size(None);
+        assert!(
+            size >= 10,
+            "the window dropped to {size} after a busy holder"
+        );
+    }
+
+    /// Holders that stay busy past `BUSY_MAX_WAIT` end the stream with `Unavailable`.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_gives_up_when_holders_stay_busy() {
+        let mut scenario = adaptive_scenario(1, 1, u64::MAX);
+        scenario.window.adaptive = None;
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            vec![FindWorkerEvent::Busy; 200],
+            vec![QueryEvent::Full],
+        );
+        let mut controller =
+            StreamController::new(scenario.request(&scenario.streams[0], 0), network, 0, 1)
+                .unwrap();
+        let start = Instant::now();
+
+        let result = controller.next().await.unwrap();
+
+        assert!(matches!(result, Err(RequestError::Unavailable)));
+        assert!(start.elapsed() >= BUSY_MAX_WAIT);
+        assert!(start.elapsed() < BUSY_MAX_WAIT + Duration::from_secs(1));
     }
 
     /// Once result sizes are known, an adaptive stream reserves pod bytes for

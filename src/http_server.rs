@@ -1002,7 +1002,7 @@ async fn get_worker(
 ) -> Response {
     let worker_id = match client.find_worker(&dataset_id, start_block) {
         Ok(worker_id) => worker_id.worker(),
-        Err(NoWorker::AllUnavailable) => {
+        Err(NoWorker::AllUnavailable | NoWorker::Busy) => {
             return coded_response(
                 ErrorCode::NoWorkers,
                 format!("No available worker for dataset {dataset} block {start_block}"),

@@ -520,11 +520,6 @@ impl AdaptiveWindow {
             self.threshold = self.cwnd;
         }
     }
-
-    /// No worker was free for one more chunk: growth past the slots in use buys nothing.
-    pub fn cap_at(&mut self, slots: usize) {
-        self.cwnd = self.cwnd.min(slots.max(1) as f64);
-    }
 }
 
 #[cfg(test)]
@@ -839,15 +834,6 @@ mod tests {
         window.on_refusal(now + Duration::from_millis(10));
 
         assert_eq!(window.size(None), 5);
-    }
-
-    #[test]
-    fn no_free_worker_caps_the_window_at_the_slots_in_use() {
-        let mut window = AdaptiveWindow::new(params(), 400);
-        window.cap_at(3);
-        assert_eq!(window.size(None), 3);
-        window.cap_at(0);
-        assert_eq!(window.size(None), 1);
     }
 
     #[test]
