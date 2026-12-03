@@ -139,14 +139,17 @@ pub struct WorkDelta {
     /// counts them.
     pub chunks_downloaded: u64,
     /// Time the stream paused because every worker holding a chunk asked it to
-    /// back off, as the "Stream finished" line counts it (`throttled_for`).
+    /// back off, as the "Stream finished" line counts it (`throttled_for`):
+    /// each poll that finds a slot paused adds the pause's remaining time, so a
+    /// pause polled more than once is counted more than once.
     pub throttled_ms: u64,
     /// From the request reaching the tap to the response head: for a stream,
     /// admission and its first chunk. Only on a response's first record, and
     /// zero on every later one, so it sums per response like the rest.
     pub first_byte_ms: u64,
     /// Time the body was polled and had nothing ready: waiting on workers or
-    /// the real-time source, encoding included.
+    /// the real-time source, encoding included, and on a paced response the
+    /// time the pacer held bytes it already had.
     pub waited_for_source_ms: u64,
     /// Time a frame the body had yielded waited for the transport to ask for
     /// the next one: the client, or the network to it, not reading.

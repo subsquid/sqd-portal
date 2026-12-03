@@ -1096,10 +1096,13 @@ async fn execute_query(
         Compression::Gzip,
         None,
     );
+    // Outside the stream controller, so counted here: one chunk query, one result.
+    crate::auth::usage_work::query_sent();
     let result = match fut.await {
         Ok(success) => success.ok,
         Err(err) => return RequestError::from_query_error(err, worker_id).into_response(),
     };
+    crate::auth::usage_work::chunk_downloaded();
     match json_lines_to_json(&result.data) {
         Ok(data) => Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
