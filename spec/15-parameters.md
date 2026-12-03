@@ -29,7 +29,7 @@ assumes, not knobs it owns.
 
 | Parameter | Role (where used) | Observed | Target |
 |---|---|---|---|
-| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds first-byte wait — an aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
+| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds the first-byte wait and, without congestion control, each body read — a worker that still sends is never cut. An aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
 | P-WORKER-CONNECT-TIMEOUT | Worker stream connect deadline — transport crate default, not operator-bound today (GAP-26) | 10 s | 10 s |
 | P-HOTBLOCKS-CONNECT-TIMEOUT | Real-time source connect deadline (REQ-22) | 1 s | 1 s |
 | P-HOTBLOCKS-READ-TIMEOUT | Real-time source per-read deadline; must stay < P-CLIENT-TIMEOUT (REQ-22, ADR-010). A replayed request spends it twice (ADR-015) | 20 s | 20 s |
