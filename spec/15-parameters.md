@@ -53,6 +53,7 @@ assumes, not knobs it owns.
 | P-RETRIES-DEFAULT | Default extra attempts per chunk (REQ-41) | 1 | 1 |
 | P-TIMEOUT-QUANTILE | Quantile of recent durations that triggers a speculative retry | 0.5 | 0.5 |
 | P-MAX-IDLE-TIME | Max wait on a fully backed-off worker set before refusing as overload | 1 s *(fixed)* | 1 s |
+| P-BUSY-MAX-WAIT | Max wait of a slot whose every holder runs P-MAX-QUERIES-PER-WORKER before the stream ends as DATA-UNAVAILABLE | 5 s *(fixed)* | 5 s |
 
 ## Bandwidth regulation
 
