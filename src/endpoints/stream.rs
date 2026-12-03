@@ -448,8 +448,15 @@ pub(crate) fn restrict_request(config: &Config, request: StreamRequest) -> Strea
         (None, Some(limit)) => Some(limit),
         (None, None) => None,
     };
+    // An adaptive stream has its own operator limit, so `max_buffer_size` can
+    // stay low for fixed streams.
+    let window_limit = if request.adaptive.is_some() {
+        config.adaptive_window.max_window
+    } else {
+        config.max_buffer_size
+    };
     StreamRequest {
-        buffer_size: request.buffer_size.min(config.max_buffer_size),
+        buffer_size: request.buffer_size.min(window_limit),
         // This is an operator-controlled memory cap, not a client-tunable request option.
         max_stored_results_per_chunk: config.max_stored_results_per_chunk.max(1),
         max_chunks,
