@@ -443,6 +443,8 @@ impl QueryError {
 pub enum SendQueryError {
     #[error("no workers for the given block are available")]
     NoWorkers,
+    #[error("all workers for the given block run their query limit")]
+    Busy,
     #[error("the rate limit has been exceeded for all workers")]
     Backoff(Instant),
 }

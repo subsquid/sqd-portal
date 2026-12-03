@@ -23,7 +23,10 @@ const FIRST_COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum NoWorker {
+    /// No worker holds the chunk.
     AllUnavailable,
+    /// Every holder runs its query limit. A query place frees when one of them ends.
+    Busy,
     Backoff(Instant),
 }
 
@@ -83,7 +86,7 @@ impl WorkersPool {
 
     pub fn pick(&mut self, workers: impl IntoIterator<Item = PeerId>) -> Result<PeerId, NoWorker> {
         let now = Instant::now();
-        let (worker, best_priority) = workers
+        let candidates: Vec<(PeerId, Priority)> = workers
             .into_iter()
             .map(|peer_id| {
                 let priority = self
@@ -92,6 +95,10 @@ impl WorkersPool {
                     .map_or_else(Self::default_priority, |stats| self.priority(stats, now));
                 (peer_id, priority)
             })
+            .collect();
+        let (worker, best_priority) = candidates
+            .iter()
+            .copied()
             .min_by_key(|&(_, priority)| priority)
             .ok_or(NoWorker::AllUnavailable)?;
 
@@ -103,12 +110,21 @@ impl WorkersPool {
         metrics::report_worker_picked(&worker, &format!("{:?}", best_priority.0));
 
         match best_priority.0 {
-            PriorityGroup::Unavailable => Err(NoWorker::AllUnavailable),
+            PriorityGroup::Unavailable => Err(NoWorker::Busy),
             PriorityGroup::Best | PriorityGroup::Cooldown => {
                 self.lease(worker);
                 Ok(worker)
             }
             PriorityGroup::Backoff => {
+                // A holder at its query limit frees a place when one query ends, which
+                // is usually sooner than a backoff ends, so wait for it as busy.
+                let any_busy = candidates
+                    .iter()
+                    .any(|(_, priority)| priority.0 == PriorityGroup::Unavailable);
+                if any_busy {
+                    return Err(NoWorker::Busy);
+                }
+
                 let until = self
                     .workers
                     .get(&worker)
@@ -351,7 +367,19 @@ mod tests {
 
         let picked = pool.pick([worker]);
 
-        assert!(matches!(picked, Err(NoWorker::AllUnavailable)));
+        assert!(matches!(picked, Err(NoWorker::Busy)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_holder_is_waited_for_before_a_backed_off_one() {
+        let mut pool = pool(1);
+        let (busy, backed_off) = (PeerId::random(), PeerId::random());
+        pool.lease(busy);
+        pool.hint_backoff(backed_off, Duration::from_secs(30));
+
+        let picked = pool.pick([backed_off, busy]);
+
+        assert!(matches!(picked, Err(NoWorker::Busy)), "got {picked:?}");
     }
 
     #[tokio::test(start_paused = true)]
