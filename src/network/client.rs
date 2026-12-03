@@ -252,6 +252,7 @@ impl Drop for QueryGuard {
 }
 
 const CHUNK_SIZE: usize = 1024 * 1024;
+const SIMPLE_READ_SIZE: usize = 64 * 1024;
 const LOGS_QUEUE_SIZE: usize = 10000;
 const MAX_LOGS_CHUNK_SIZE: usize = 100;
 const CONCURRENT_LOGS: usize = 5;
@@ -1182,29 +1183,41 @@ async fn read_response_with_permits(
     }
 }
 
+/// `stall_timeout` bounds each read, not the whole body: a worker that still
+/// sends data is never cut, however large the result.
 async fn read_response_simple(
     stream: &mut (impl futures::AsyncRead + Unpin),
     buf: &mut Vec<u8>,
-    timeout: Duration,
+    stall_timeout: Duration,
     max_size: u64,
 ) -> Result<Duration, ReadError> {
     let read_start = Instant::now();
-    let fut = async {
-        let remaining = max_size + 1 - buf.len() as u64;
-        stream
-            .take(remaining)
-            .read_to_end(buf)
-            .await
-            .map_err(|e| ReadError::Transport(e.to_string()))?;
+    loop {
+        // Reads go straight into `buf`: no scratch buffer and no copy.
+        let start = buf.len();
+        buf.resize(start + SIMPLE_READ_SIZE, 0);
+        let read = tokio::time::timeout(stall_timeout, stream.read(&mut buf[start..])).await;
+        let n = match read {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                buf.truncate(start);
+                return Err(ReadError::Transport(e.to_string()));
+            }
+            Err(_) => {
+                buf.truncate(start);
+                return Err(ReadError::Transport("timed out reading response".into()));
+            }
+        };
+        buf.truncate(start + n);
+
+        if n == 0 {
+            return Ok(read_start.elapsed());
+        }
+
         if buf.len() as u64 > max_size {
             return Err(ReadError::TooLarge);
         }
-        Ok(())
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .unwrap_or_else(|_| Err(ReadError::Transport("timed out reading response".into())))?;
-    Ok(read_start.elapsed())
+    }
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -1256,6 +1269,50 @@ mod tests {
             result.hash,
             "0x151e093f39962caed11a903e118d74712dbf7ee18e6107224f519831b5079af8"
         );
+    }
+
+    /// A body that sends `parts` pieces with `gap` before each one, then optionally stalls.
+    fn trickled_body(
+        parts: usize,
+        gap: Duration,
+        stall_at_end: bool,
+    ) -> impl futures::AsyncRead + Unpin {
+        use futures::TryStreamExt;
+
+        let body = async_stream::stream! {
+            for _ in 0..parts {
+                tokio::time::sleep(gap).await;
+                yield Ok::<_, std::io::Error>(vec![7u8; 10]);
+            }
+            if stall_at_end {
+                futures::future::pending::<()>().await;
+            }
+        };
+        Box::pin(body).into_async_read()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_body_that_keeps_sending_is_read_past_the_stall_timeout() {
+        let stall_timeout = Duration::from_secs(5);
+        let mut body = trickled_body(30, Duration::from_secs(4), false);
+        let mut buf = Vec::new();
+
+        let result = read_response_simple(&mut body, &mut buf, stall_timeout, 1000).await;
+
+        assert!(result.is_ok(), "a body that never stalls is read in full");
+        assert_eq!(buf.len(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stalls_longer_than_the_timeout_fails() {
+        let stall_timeout = Duration::from_secs(5);
+        let mut body = trickled_body(3, Duration::from_secs(1), true);
+        let mut buf = Vec::new();
+
+        let result = read_response_simple(&mut body, &mut buf, stall_timeout, 1000).await;
+
+        assert!(matches!(result, Err(ReadError::Transport(_))));
+        assert_eq!(buf.len(), 30, "the bytes before the stall were read");
     }
 
     #[test]
