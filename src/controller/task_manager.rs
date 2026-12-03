@@ -19,7 +19,10 @@ use crate::{
     types::{RequestError, ResponseChunk, StreamRequest},
 };
 
-use super::stream::StreamController;
+use super::{
+    budget::{DatasetStreams, PodBuffers},
+    stream::StreamController,
+};
 
 /// Flush interval for unchanged occupancy.
 const OCCUPANCY_TICK: Duration = Duration::from_millis(100);
@@ -137,6 +140,8 @@ pub struct TaskManager {
     next_stream_index: AtomicU32,
     bandwidth_utilization_threshold: f64,
     priority_stride: u32,
+    pod_buffers: Arc<PodBuffers>,
+    dataset_streams: DatasetStreams,
 }
 
 impl TaskManager {
@@ -151,6 +156,8 @@ impl TaskManager {
             next_stream_index: AtomicU32::new(0),
             bandwidth_utilization_threshold: config.congestion.headroom_threshold,
             priority_stride: config.congestion.priority_stride,
+            pod_buffers: Arc::new(PodBuffers::new(config.adaptive_window.pod_budget_bytes)),
+            dataset_streams: DatasetStreams::default(),
         }
     }
 
@@ -173,6 +180,14 @@ impl TaskManager {
             }
         }
 
+        // Fixed streams are not refused here, so the budget changes nothing
+        // for streams that did not ask for the adaptive window.
+        if request.adaptive.is_some() && self.pod_buffers.over_budget() {
+            self.running_tasks.fetch_sub(1, Ordering::Relaxed);
+            metrics::report_stream_refused(RefusalReason::Memory);
+            return Err(RequestError::BusyFor(Duration::from_secs(1)));
+        }
+
         self.occupancy.record(OccupancyEvent::Started);
         metrics::ACTIVE_STREAMS.inc();
 
@@ -190,12 +205,17 @@ impl TaskManager {
         }
 
         let stream_index = self.next_stream_index.fetch_add(1, Ordering::Relaxed);
+        let dataset_share = request
+            .adaptive
+            .is_some()
+            .then(|| self.dataset_streams.join(&request.dataset_id));
         let mut streamer = StreamController::new(
             request,
             self.network_client.clone(),
             stream_index,
             self.priority_stride,
-        )?;
+        )?
+        .with_pod(self.pod_buffers.clone(), dataset_share);
         let first_chunk = streamer
             .next()
             .instrument(tracing::debug_span!("stream_next"))

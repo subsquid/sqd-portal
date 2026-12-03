@@ -48,8 +48,9 @@ use crate::{
     hotblocks::{traceless_key, HeadMode, HotblocksHandle},
     network::{NetworkClient, NoWorker, NotReady},
     types::{
-        coded_response, error_body_response, error_response, ChunkId, DatasetId, ErrorBody,
-        ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest, RETRY_AFTER_FLOOR,
+        coded_response, error_body_response, error_response, AdaptiveParams, ChunkId, DatasetId,
+        ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
+        RETRY_AFTER_FLOOR,
     },
     utils::logging,
 };
@@ -1175,7 +1176,7 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
-        let buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
+        let requested_buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
             Some(Ok(0)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1183,7 +1184,7 @@ where
                 }
                 .into_response())
             }
-            Some(Ok(value)) => value,
+            Some(Ok(value)) => Some(value),
             Some(Err(e)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1191,8 +1192,13 @@ where
                 }
                 .into_response())
             }
-            None => config.default_buffer_size,
+            None => None,
         };
+
+        let adaptive = parse_flag(&params, "adaptive").map_err(IntoResponse::into_response)?;
+        let lazy_lease = config.adaptive_window.enabled
+            && parse_flag(&params, "lazy_lease").map_err(IntoResponse::into_response)?;
+        let (buffer_size, adaptive) = resolve_window(&config, requested_buffer_size, adaptive);
         let timeout_quantile = match params.get("timeout_quantile") {
             Some(value) => match value.parse() {
                 Ok(quantile) => quantile,
@@ -1264,7 +1270,46 @@ where
             compression,
             skip_parent_hash_validation: config.skip_parent_hash_validation,
             age_limit: paced.map(|paced| paced.age_limit),
+            adaptive,
+            lazy_lease,
         })
+    }
+}
+
+/// The window limit of a stream, and its adaptive params when the client asked
+/// for the adaptive window and the operator allows it.
+fn resolve_window(
+    config: &Config,
+    requested_buffer_size: Option<usize>,
+    adaptive: bool,
+) -> (usize, Option<AdaptiveParams>) {
+    let adaptive_config = &config.adaptive_window;
+    if !(adaptive && adaptive_config.enabled) {
+        let buffer_size = requested_buffer_size.unwrap_or(config.default_buffer_size);
+        return (buffer_size, None);
+    }
+
+    // The client `buffer_size` stays a hard limit of an adaptive stream.
+    let limit = requested_buffer_size
+        .unwrap_or(adaptive_config.max_window)
+        .min(adaptive_config.max_window);
+    let params = AdaptiveParams {
+        initial_window: adaptive_config.initial_window,
+        stream_budget_bytes: adaptive_config.stream_budget_bytes,
+        decrease_factor: adaptive_config.decrease_factor,
+        dataset_max_slots: adaptive_config.dataset_max_slots,
+    };
+    (limit, Some(params))
+}
+
+fn parse_flag(params: &HashMap<String, String>, param: &'static str) -> Result<bool, RequestError> {
+    match params.get(param).map(String::as_str) {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err(RequestError::InvalidParam {
+            param,
+            message: format!("{param} must be true or false, got {other:?}"),
+        }),
     }
 }
 
@@ -1565,6 +1610,59 @@ mod tests {
     use super::*;
     use crate::types::server_overloaded;
     use std::time::Duration;
+
+    fn config_with_adaptive(enabled: bool) -> Config {
+        let mut config: Config = serde_yaml::from_str(
+            "hostname: portal.example\nsqd_network:\n  datasets: https://example.invalid/d.yaml\n",
+        )
+        .unwrap();
+        config.adaptive_window.enabled = enabled;
+        config.adaptive_window.max_window = 400;
+        config.default_buffer_size = 10;
+        config
+    }
+
+    #[test]
+    fn an_adaptive_stream_grows_up_to_the_operator_window_limit() {
+        let config = config_with_adaptive(true);
+
+        let (limit, params) = resolve_window(&config, None, true);
+        assert_eq!(limit, 400);
+        assert!(params.is_some());
+
+        let (limit, _) = resolve_window(&config, Some(50), true);
+        assert_eq!(limit, 50, "the client buffer_size stays a hard limit");
+
+        let (limit, _) = resolve_window(&config, Some(5000), true);
+        assert_eq!(limit, 400);
+    }
+
+    #[test]
+    fn the_adaptive_param_changes_nothing_while_the_operator_disables_it() {
+        let config = config_with_adaptive(false);
+        assert_eq!(resolve_window(&config, None, true).0, 10);
+        assert!(resolve_window(&config, None, true).1.is_none());
+        assert_eq!(resolve_window(&config, Some(30), true).0, 30);
+    }
+
+    #[test]
+    fn a_fixed_stream_keeps_the_default_window() {
+        let config = config_with_adaptive(true);
+        let (limit, params) = resolve_window(&config, None, false);
+        assert_eq!(limit, 10);
+        assert!(params.is_none());
+    }
+
+    #[test]
+    fn a_flag_param_takes_true_false_one_and_zero_only() {
+        let params = |value: &str| HashMap::from([("adaptive".to_owned(), value.to_owned())]);
+        assert!(parse_flag(&params("true"), "adaptive").unwrap());
+        assert!(parse_flag(&params("1"), "adaptive").unwrap());
+        assert!(!parse_flag(&params("false"), "adaptive").unwrap());
+        assert!(!parse_flag(&params("0"), "adaptive").unwrap());
+        assert!(!parse_flag(&HashMap::new(), "adaptive").unwrap());
+        assert!(parse_flag(&params("yes"), "adaptive").is_err());
+    }
 
     /// A server-side test can only see that a header is *on* the response — whether a
     /// browser hands it to JavaScript is decided by `access-control-expose-headers`, and

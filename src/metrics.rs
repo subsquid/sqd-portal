@@ -44,6 +44,8 @@ pub enum RefusalReason {
     WorkersPaused,
     /// Every attempt at a chunk was refused for capacity.
     WorkersRateLimited,
+    /// Buffered result bytes are above `adaptive_window.pod_budget_bytes`.
+    Memory,
 }
 
 impl RefusalReason {
@@ -53,6 +55,7 @@ impl RefusalReason {
             Self::Bandwidth => "bandwidth",
             Self::WorkersPaused => "workers_paused",
             Self::WorkersRateLimited => "workers_rate_limited",
+            Self::Memory => "memory",
         }
     }
 }
@@ -245,6 +248,12 @@ lazy_static::lazy_static! {
     pub static ref STREAM_BLOCKS_PER_SECOND: Family<Labels, Histogram> =
         Family::new_with_constructor(|| Histogram::new(exponential_buckets(1., 3.0, 20)));
     pub static ref STREAM_THROTTLED_RATIO: Histogram = Histogram::new(iter::empty());
+    pub static ref BUFFERED_BYTES: Gauge = Default::default();
+    static ref STREAM_PEAK_BUFFERED_BYTES: Family<Labels, Histogram> =
+        Family::new_with_constructor(|| Histogram::new(exponential_buckets(65536., 2.0, 16)));
+    static ref STREAM_PEAK_WINDOW: Histogram = Histogram::new(buckets(1., 12));
+    static ref STREAM_LIMITED_SECONDS: Family<Labels, Counter<f64>> = Default::default();
+    static ref WINDOW_FILLS_BLOCKED: Family<Labels, Counter> = Default::default();
 
     static ref HOTBLOCKS_REQUESTS: Family<Labels, Counter> = Default::default();
 
@@ -700,6 +709,76 @@ pub fn report_stream_completed(
     STREAM_THROTTLED_RATIO.observe(throttled / duration);
 }
 
+/// What a stream waited on between two of its polls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitedBy {
+    /// The client polled and got no data.
+    Workers,
+    /// Data was handed out, and the client had not polled again yet.
+    Client,
+}
+
+impl LimitedBy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workers => "workers",
+            Self::Client => "client",
+        }
+    }
+}
+
+const fn window_mode(adaptive: bool) -> &'static str {
+    if adaptive {
+        "adaptive"
+    } else {
+        "fixed"
+    }
+}
+
+pub fn report_stream_limited(by: LimitedBy, adaptive: bool, seconds: f64) {
+    STREAM_LIMITED_SECONDS
+        .get_or_create(&vec![
+            ("by".to_owned(), by.as_str().to_owned()),
+            ("mode".to_owned(), window_mode(adaptive).to_owned()),
+        ])
+        .inc_by(seconds);
+}
+
+/// Which budget stopped an adaptive stream from starting a chunk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FillBlockedBy {
+    StreamBudget,
+    PodBudget,
+}
+
+impl FillBlockedBy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::StreamBudget => "stream_budget",
+            Self::PodBudget => "pod_budget",
+        }
+    }
+}
+
+pub fn report_fill_blocked(by: FillBlockedBy) {
+    WINDOW_FILLS_BLOCKED
+        .get_or_create(&vec![("by".to_owned(), by.as_str().to_owned())])
+        .inc();
+}
+
+/// `peak_window` is `None` for a fixed window.
+pub fn report_stream_window(peak_buffered_bytes: u64, peak_window: Option<usize>) {
+    STREAM_PEAK_BUFFERED_BYTES
+        .get_or_create(&vec![(
+            "mode".to_owned(),
+            window_mode(peak_window.is_some()).to_owned(),
+        )])
+        .observe(peak_buffered_bytes as f64);
+    if let Some(window) = peak_window {
+        STREAM_PEAK_WINDOW.observe(window as f64);
+    }
+}
+
 pub fn report_chunk_list_updated(
     dataset_id: &DatasetId,
     dataset_name: Option<String>,
@@ -861,6 +940,32 @@ pub fn register_metrics(registry: &mut Registry) {
         "stream_throttled_ratio",
         "Throttled time of completed streams relative to their duration",
         STREAM_THROTTLED_RATIO.clone(),
+    );
+
+    registry.register(
+        "stream_buffered_bytes",
+        "Result bytes that all streams hold in their windows",
+        BUFFERED_BYTES.clone(),
+    );
+    registry.register(
+        "stream_peak_buffered_bytes",
+        "Peak result bytes that one completed stream held in its window",
+        STREAM_PEAK_BUFFERED_BYTES.clone(),
+    );
+    registry.register(
+        "stream_peak_window",
+        "Peak window size of completed adaptive streams",
+        STREAM_PEAK_WINDOW.clone(),
+    );
+    registry.register(
+        "stream_limited_seconds",
+        "Stream-seconds spent waiting, by what the stream waited on: workers or the client",
+        STREAM_LIMITED_SECONDS.clone(),
+    );
+    registry.register(
+        "stream_window_fills_blocked",
+        "Times an adaptive stream did not start a chunk because of a byte budget",
+        WINDOW_FILLS_BLOCKED.clone(),
     );
 
     registry.register(
