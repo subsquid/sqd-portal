@@ -29,9 +29,9 @@ const SHRINK_INTERVAL: Duration = Duration::from_secs(1);
 /// streams reserve for their queries in flight.
 ///
 /// Admission and claims read only `committed`, the sum of both, as one atomic.
-/// Two separate reads could miss a result that lands between them. A result
-/// adds its bytes before it releases its reservation, so `committed` never
-/// dips during the handoff.
+/// Two separate reads could miss a result that lands between them. When a
+/// payload changes owner, `committed` changes once, by the net amount, so it
+/// neither dips nor counts the payload twice.
 pub struct PodBuffers {
     committed: Gauge,
     bytes: Gauge,
@@ -90,6 +90,13 @@ impl PodBuffers {
     fn add_reserved(&self, delta: i64) {
         self.committed.inc_by(delta);
         self.reserved.inc_by(delta);
+    }
+
+    /// A result of `bytes` replaces a reservation of `reserved` bytes.
+    fn replace_reservation(&self, bytes: u64, reserved: u64) {
+        self.committed.inc_by(delta(reserved, bytes));
+        self.bytes.inc_by(bytes as i64);
+        self.reserved.inc_by(-(reserved as i64));
     }
 
     /// Adds `bytes` to the committed total if the pod stays within its budget,
@@ -162,8 +169,15 @@ impl StreamBytes {
 
     /// Sets the bytes of the results in the window.
     pub fn set(&self, bytes: u64) {
+        self.set_with_handoff(bytes, 0);
+    }
+
+    /// Sets the bytes of the results in the window. `handed_over`: the
+    /// charges of taken results, which the pod already counts. They become
+    /// window bytes, or leave with a response, in the same single update.
+    pub fn set_with_handoff(&self, bytes: u64, handed_over: u64) {
         let old = self.0.held.swap(bytes, Ordering::Relaxed);
-        self.0.pod.add_bytes(delta(old, bytes));
+        self.0.pod.add_bytes(delta(old + handed_over, bytes));
         self.0.note_peak();
     }
 
@@ -231,12 +245,20 @@ pub struct SlotReservation {
 
 impl SlotReservation {
     pub fn release(&self) {
-        let bytes = self.bytes.swap(RELEASED, Ordering::Relaxed);
-        if bytes == RELEASED || bytes == 0 {
+        let bytes = self.take();
+        if bytes == 0 {
             return;
         }
         self.charge.reserved.fetch_sub(bytes, Ordering::Relaxed);
         self.charge.pod.add_reserved(-(bytes as i64));
+    }
+
+    /// Closes the reservation and returns its bytes, zero if it was released.
+    fn take(&self) -> u64 {
+        match self.bytes.swap(RELEASED, Ordering::Relaxed) {
+            RELEASED => 0,
+            bytes => bytes,
+        }
     }
 
     /// Raises an open reservation to `estimate`, so a query that started with
@@ -277,17 +299,22 @@ impl Drop for SlotReservation {
 pub struct ResultLander(Arc<StreamCharge>);
 
 impl ResultLander {
-    /// Charges a result that arrived and that the stream has not polled yet.
-    /// A stalled client does not poll, so without this its results are not seen.
-    pub fn land(self, bytes: u64) -> LandedBytes {
+    /// Charges a result that arrived and that the stream has not polled yet,
+    /// in place of its slot's reservation. A stalled client does not poll, so
+    /// without this its results are not seen. A second hedge of the slot finds
+    /// the reservation released and only adds its bytes.
+    pub fn land(self, bytes: u64, reservation: &SlotReservation) -> LandedBytes {
         let charge = self.0;
+        let reserved = reservation.take();
         charge.landed.fetch_add(bytes, Ordering::Relaxed);
-        charge.pod.add_bytes(bytes as i64);
+        charge.reserved.fetch_sub(reserved, Ordering::Relaxed);
+        charge.pod.replace_reservation(bytes, reserved);
         charge.note_peak();
         LandedBytes {
             charge,
             bytes,
             in_stream: true,
+            pod_charged: true,
         }
     }
 }
@@ -299,13 +326,12 @@ pub struct LandedBytes {
     bytes: u64,
     /// The stream counts the result in its landed bytes.
     in_stream: bool,
+    /// The pod counts the result as this value's charge.
+    pod_charged: bool,
 }
 
 impl LandedBytes {
-    /// The stream took the result into its window. The stream stops counting
-    /// it as landed now, so its peak counts the result once, in the window.
-    /// The pod keeps the charge until this value drops.
-    pub fn taken(&mut self) {
+    fn taken(&mut self) {
         if self.in_stream {
             self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
             self.in_stream = false;
@@ -313,10 +339,21 @@ impl LandedBytes {
     }
 }
 
+impl LandedBytes {
+    /// Hands the pod charge to [`StreamBytes::set_with_handoff`] and returns its bytes.
+    pub fn hand_over(mut self) -> u64 {
+        self.taken();
+        self.pod_charged = false;
+        self.bytes
+    }
+}
+
 impl Drop for LandedBytes {
     fn drop(&mut self) {
         self.taken();
-        self.charge.pod.add_bytes(-(self.bytes as i64));
+        if self.pod_charged {
+            self.charge.pod.add_bytes(-(self.bytes as i64));
+        }
     }
 }
 
@@ -394,7 +431,7 @@ impl AdaptiveWindow {
             params,
             cwnd: initial as f64,
             limit,
-            peak: initial,
+            peak: 0,
             last_shrink: None,
             round_size: initial,
             round_results: 0,
@@ -419,8 +456,14 @@ impl AdaptiveWindow {
         }
     }
 
+    /// The largest window the stream filled to, with the dataset share applied.
     pub fn peak(&self) -> usize {
         self.peak
+    }
+
+    /// Records the window size that a fill applies.
+    pub fn note_size(&mut self, size: usize) {
+        self.peak = self.peak.max(size);
     }
 
     /// The client polled and got no data.
@@ -446,7 +489,6 @@ impl AdaptiveWindow {
 
     fn grow(&mut self) {
         self.cwnd = (self.cwnd + 1.0).min(self.limit as f64);
-        self.peak = self.peak.max(self.cwnd as usize);
     }
 
     pub fn shrink(&mut self, now: Instant) {
@@ -556,12 +598,29 @@ mod tests {
         let reservation = stream.claim(40, false).unwrap();
         assert_eq!(pod.committed(), 40);
 
-        let landed = stream.lander().land(40);
-        assert_eq!(pod.committed(), 80, "the bytes come before the release");
-        reservation.release();
-        assert_eq!(pod.committed(), 40);
+        let landed = stream.lander().land(40, &reservation);
+        assert_eq!(
+            pod.committed(),
+            40,
+            "the result replaces its reservation at once"
+        );
+        assert_eq!((pod.bytes(), pod.reserved()), (40, 0));
 
-        drop(landed);
+        let hedge = stream.lander().land(40, &reservation);
+        assert_eq!(pod.committed(), 80, "a second hedge only adds its bytes");
+        drop(hedge);
+
+        // The stream takes the result into its window in one update.
+        let handed = landed.hand_over();
+        stream.set_with_handoff(40, handed);
+        assert_eq!(pod.committed(), 40);
+        assert_eq!(
+            stream.peak(),
+            80,
+            "both hedged copies were in memory at once"
+        );
+
+        stream.set(0);
         assert_eq!(pod.committed(), 0);
     }
 
@@ -607,7 +666,7 @@ mod tests {
         let pod = Arc::new(PodBuffers::new(0));
         let stream = StreamBytes::new(pod.clone());
 
-        let landed = stream.lander().land(40);
+        let landed = stream.lander().land(40, &stream.no_reservation());
         assert_eq!(pod.bytes(), 40);
         assert_eq!(stream.committed(), 40);
 
@@ -621,8 +680,8 @@ mod tests {
         let stream = StreamBytes::new(pod.clone());
         stream.set(10);
 
-        let first = stream.lander().land(30);
-        let second = stream.lander().land(30);
+        let first = stream.lander().land(30, &stream.no_reservation());
+        let second = stream.lander().land(30, &stream.no_reservation());
         assert_eq!(stream.peak(), 70);
 
         drop((first, second));
@@ -633,23 +692,19 @@ mod tests {
     fn the_peak_counts_a_taken_result_once() {
         let pod = Arc::new(PodBuffers::new(0));
         let stream = StreamBytes::new(pod.clone());
-        let mut first = stream.lander().land(100);
-        let mut second = stream.lander().land(100);
+        let first = stream.lander().land(100, &stream.no_reservation());
+        let second = stream.lander().land(100, &stream.no_reservation());
         assert_eq!(stream.peak(), 200);
 
         // The next poll takes both, sends one and keeps the other in the window.
-        first.taken();
-        second.taken();
-        stream.set(100);
+        let handed = first.hand_over() + second.hand_over();
+        stream.set_with_handoff(100, handed);
         assert_eq!(stream.peak(), 200);
         assert_eq!(
             pod.bytes(),
-            300,
-            "the pod keeps the charge until the handoff ends"
+            100,
+            "each result is counted once after the handoff"
         );
-
-        drop((first, second));
-        assert_eq!(pod.bytes(), 100);
     }
 
     #[test]
@@ -674,7 +729,6 @@ mod tests {
             window.on_result(true);
         }
         assert_eq!(window.size(None), 12);
-        assert_eq!(window.peak(), 12);
     }
 
     #[test]
@@ -757,6 +811,11 @@ mod tests {
         let second = streams.join(&dataset);
         let third = streams.join(&dataset);
         assert_eq!(window.size(Some(&first)), 4);
+
+        let mut shared = window;
+        shared.note_size(shared.size(Some(&first)));
+        assert_eq!(shared.peak(), 4, "the peak is the window the fill applied");
+        let window = shared;
 
         drop(second);
         drop(third);

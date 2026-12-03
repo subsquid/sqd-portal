@@ -743,13 +743,36 @@ const fn window_mode(adaptive: bool) -> &'static str {
     }
 }
 
-pub fn report_stream_limited(by: LimitedBy, adaptive: bool, seconds: f64) {
-    STREAM_LIMITED_SECONDS
-        .get_or_create(&vec![
-            ("by".to_owned(), by.as_str().to_owned()),
-            ("mode".to_owned(), window_mode(adaptive).to_owned()),
-        ])
-        .inc_by(seconds);
+/// One stream's handles on `stream_limited_seconds`, resolved once at stream
+/// start so a poll costs an atomic add rather than a label lookup.
+pub struct LimitedCounters {
+    workers: Counter<f64>,
+    client: Counter<f64>,
+}
+
+impl LimitedCounters {
+    pub fn new(adaptive: bool) -> Self {
+        let handle = |by: LimitedBy| {
+            STREAM_LIMITED_SECONDS
+                .get_or_create(&vec![
+                    ("by".to_owned(), by.as_str().to_owned()),
+                    ("mode".to_owned(), window_mode(adaptive).to_owned()),
+                ])
+                .clone()
+        };
+        Self {
+            workers: handle(LimitedBy::Workers),
+            client: handle(LimitedBy::Client),
+        }
+    }
+
+    pub fn report(&self, by: LimitedBy, seconds: f64) {
+        let counter = match by {
+            LimitedBy::Workers => &self.workers,
+            LimitedBy::Client => &self.client,
+        };
+        counter.inc_by(seconds);
+    }
 }
 
 /// Which budget stopped an adaptive stream from starting a chunk.

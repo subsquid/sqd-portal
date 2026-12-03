@@ -207,17 +207,19 @@ impl TaskManager {
         }
 
         let stream_index = self.next_stream_index.fetch_add(1, Ordering::Relaxed);
-        let dataset_share = request
+        // With no slot limit to share, the count is never read.
+        let shares_slots = request
             .adaptive
-            .is_some()
-            .then(|| self.dataset_streams.join(&request.dataset_id));
-        let mut streamer = StreamController::new(
+            .is_some_and(|params| params.dataset_max_slots > 0);
+        let dataset_share = shares_slots.then(|| self.dataset_streams.join(&request.dataset_id));
+        let mut streamer = StreamController::new_metered(
             request,
             self.network_client.clone(),
             stream_index,
             self.priority_stride,
-        )?
-        .with_pod(self.pod_buffers.clone(), dataset_share);
+            self.pod_buffers.clone(),
+            dataset_share,
+        )?;
         let first_chunk = streamer
             .next()
             .instrument(tracing::debug_span!("stream_next"))

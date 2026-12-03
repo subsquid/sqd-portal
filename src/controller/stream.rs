@@ -49,7 +49,7 @@ use crate::{
         },
         timeouts::TimeoutManager,
     },
-    metrics::{self, FillBlockedBy, LimitedBy, RefusalReason},
+    metrics::{self, FillBlockedBy, LimitedBy, LimitedCounters, RefusalReason},
     network::{ChunkNotFound, NetworkClient, NoWorker, QueryResult, StreamingNetwork, WorkerLease},
     types::{
         BlockRange, ChunkId, DataChunk, ErrorCode, ExhaustionClass, QueryError, RequestError,
@@ -78,13 +78,13 @@ pub struct StreamController<N: StreamingNetwork = NetworkClient> {
     /// `None`: a fixed window of `buffer_size` slots.
     window: Option<AdaptiveWindow>,
     dataset_share: Option<DatasetShare>,
+    limited: LimitedCounters,
     /// The last fill stopped because every slot of the window was in use.
     window_full: bool,
     /// When the last poll returned, and whether it returned no data.
     last_return: Option<(Instant, bool)>,
-    /// Pod charges of results that this poll took from their tasks. They stay
-    /// until the next byte count includes the results, so the pod total never
-    /// dips. The stream itself stops counting them when it takes them.
+    /// Charges of results that this poll took from their tasks. The next byte
+    /// count moves them to the window bytes in one update.
     taken_results: Vec<LandedBytes>,
 }
 
@@ -140,6 +140,8 @@ struct PendingRequests {
     spare_attempts: usize,
     /// Released by the first result that lands, or when the slot leaves this state.
     reservation: Arc<SlotReservation>,
+    /// The latest time a lazy retry may still wait for paused workers.
+    pause_limit: Option<Instant>,
 }
 
 impl Drop for PendingRequests {
@@ -203,11 +205,27 @@ impl UpdateStatus {
 }
 
 impl<N: StreamingNetwork> StreamController<N> {
+    /// A controller whose bytes go to a private meter with no budget.
+    #[cfg(test)]
     pub fn new(
         request: StreamRequest,
         network: Arc<N>,
         stream_index: u32,
         priority_stride: u32,
+    ) -> Result<Self, RequestError> {
+        let pod = Arc::new(PodBuffers::unmetered());
+        Self::new_metered(request, network, stream_index, priority_stride, pod, None)
+    }
+
+    /// A controller that charges its bytes to `pod`. An adaptive stream also
+    /// takes its share of the dataset's slots through `share`.
+    pub fn new_metered(
+        request: StreamRequest,
+        network: Arc<N>,
+        stream_index: u32,
+        priority_stride: u32,
+        pod: Arc<PodBuffers>,
+        share: Option<DatasetShare>,
     ) -> Result<Self, RequestError> {
         let first_block = request.query.first_block();
 
@@ -244,6 +262,8 @@ impl<N: StreamingNetwork> StreamController<N> {
             .adaptive
             .map(|params| AdaptiveWindow::new(params, request.buffer_size));
 
+        let limited = LimitedCounters::new(window.is_some());
+
         Ok(Self {
             network,
             buffer: SlidingArray::with_capacity(request.buffer_size),
@@ -256,21 +276,14 @@ impl<N: StreamingNetwork> StreamController<N> {
             stream_index,
             priority_stride,
             aged_out: None,
-            buffered: StreamBytes::new(Arc::new(PodBuffers::unmetered())),
+            buffered: StreamBytes::new(pod),
             window,
-            dataset_share: None,
+            dataset_share: share,
+            limited,
             window_full: false,
             last_return: None,
             taken_results: Vec::new(),
         })
-    }
-
-    /// Charges the window's bytes to `pod`. An adaptive stream also takes its
-    /// share of the dataset's slots through `share`.
-    pub fn with_pod(mut self, pod: Arc<PodBuffers>, share: Option<DatasetShare>) -> Self {
-        self.buffered = StreamBytes::new(pod);
-        self.dataset_share = share;
-        self
     }
 
     pub fn poll_next(
@@ -341,13 +354,17 @@ impl<N: StreamingNetwork> StreamController<N> {
             self.stats.waited_for_client += waited;
             LimitedBy::Client
         };
-        metrics::report_stream_limited(by, self.window.is_some(), waited.as_secs_f64());
+        self.limited.report(by, waited.as_secs_f64());
     }
 
     fn refresh_buffered_bytes(&mut self) {
         let bytes = self.buffer.data().iter().map(ChunkSlot::stored_bytes).sum();
-        self.buffered.set(bytes);
-        self.taken_results.clear();
+        let handed_over = self
+            .taken_results
+            .drain(..)
+            .map(LandedBytes::hand_over)
+            .sum();
+        self.buffered.set_with_handoff(bytes, handed_over);
     }
 
     fn adapt_window(&mut self, result: &Poll<Option<Result<ResponseChunk, RequestError>>>) {
@@ -492,10 +509,7 @@ impl<N: StreamingNetwork> StreamController<N> {
                 // The slot holds the result from here, and the next byte count sees it.
                 let response = match response {
                     Ok((res, landed)) => {
-                        if let Some(mut landed) = landed {
-                            landed.taken();
-                            self.taken_results.push(landed);
-                        }
+                        self.taken_results.extend(landed);
                         res
                     }
                     Err(join_err) => {
@@ -564,12 +578,20 @@ impl<N: StreamingNetwork> StreamController<N> {
         let should_retry = summary.newly_finished > 0 || timed_out || summary.running == 0;
 
         if should_retry && summary.not_started == 0 && pending.spare_attempts > 0 {
-            if self.lease_spare_worker(data_range, pending) {
-                summary.not_started = 1;
-            } else if summary.running > 0 && timed_out {
-                // No free worker: the running attempt continues. Ask again after
-                // one more timeout, not at each poll.
-                pending.set_timeout(self.timeouts.current_timeout(), ctx);
+            match self.lease_spare_worker(data_range, pending) {
+                Ok(()) => summary.not_started = 1,
+                Err(NoWorker::Backoff(until)) if pending.may_wait_for_pause(until) => {
+                    // The workers pause for a short time: keep the spare attempt
+                    // and ask again when the pause ends.
+                    pending.wake_at(until, ctx);
+                    return PendingSlotPoll::NotUpdated;
+                }
+                Err(_) if summary.running > 0 && timed_out => {
+                    // No free worker: the running attempt continues. Ask again after
+                    // one more timeout, not at each poll.
+                    pending.set_timeout(self.timeouts.current_timeout(), ctx);
+                }
+                Err(_) => {}
             }
         }
 
@@ -630,13 +652,10 @@ impl<N: StreamingNetwork> StreamController<N> {
         &mut self,
         data_range: &DataRange,
         pending: &mut PendingRequests,
-    ) -> bool {
-        let Ok(lease) = self
+    ) -> Result<(), NoWorker> {
+        let lease = self
             .network
-            .find_worker(&self.request.dataset_id, *data_range.range.start())
-        else {
-            return false;
-        };
+            .find_worker(&self.request.dataset_id, *data_range.range.start())?;
 
         pending.spare_attempts -= 1;
         pending
@@ -644,7 +663,7 @@ impl<N: StreamingNetwork> StreamController<N> {
             .push(WorkerRequest::NotStarted(ReservedWorker {
                 lease: Some(lease),
             }));
-        true
+        Ok(())
     }
 
     fn start_next_attempt(
@@ -820,10 +839,19 @@ impl<N: StreamingNetwork> StreamController<N> {
                     self.request.max_stored_results_per_chunk,
                 ) =>
             {
+                // Over a budget, the part stays in its slot. When the slot
+                // reaches the front, `pop_response` hands the part out and
+                // starts the continuation, so the stream still makes progress.
+                let Some(reservation) = self.claim_for_eager_continuation() else {
+                    chunk_slot.active = Some(Slot {
+                        data_range: slot.data_range,
+                        state: RequestState::Partial(partial),
+                    });
+                    return false;
+                };
                 let (response, next_data_range) =
                     into_partial_continuation(slot.data_range, partial);
                 chunk_slot.buffered.push_back(response);
-                let reservation = self.slot_reservation();
                 let next_slot = match self.start_querying_chunk(next_data_range, reservation, ctx) {
                     Ok(slot) => slot,
                     Err(err) => {
@@ -852,6 +880,9 @@ impl<N: StreamingNetwork> StreamController<N> {
             return;
         }
         let window_size = self.window_size();
+        if let Some(window) = self.window.as_mut() {
+            window.note_size(window_size);
+        }
         let estimate = self.result_size_estimate();
         self.raise_reservations(estimate);
         while self.buffer.len() < window_size
@@ -951,9 +982,30 @@ impl<N: StreamingNetwork> StreamController<N> {
         reservation
     }
 
+    /// Claims the bytes of a continuation that starts while its slot keeps the
+    /// first part. Such a continuation adds a result to the window, so both
+    /// budgets apply. `None`: a budget is full.
+    fn claim_for_eager_continuation(&self) -> Option<Arc<SlotReservation>> {
+        let Some(window) = &self.window else {
+            return Some(self.buffered.no_reservation());
+        };
+
+        let estimate = self.result_size_estimate();
+        if self.buffered.committed() + estimate > window.stream_budget() {
+            metrics::report_fill_blocked(FillBlockedBy::StreamBudget);
+            return None;
+        }
+
+        let reservation = self.buffered.claim(estimate, false);
+        if reservation.is_none() {
+            metrics::report_fill_blocked(FillBlockedBy::PodBudget);
+        }
+        reservation
+    }
+
     /// The reservation of a query in a slot that the window already holds: a
-    /// continuation, or a new try after a wait for workers. The slot is
-    /// already in the window, so the claim does not wait for the budget.
+    /// continuation after the client took the part, or a new try after a wait
+    /// for workers. It adds no result to the window, so no budget applies.
     fn slot_reservation(&self) -> Arc<SlotReservation> {
         if self.window.is_none() {
             return self.buffered.no_reservation();
@@ -1179,11 +1231,7 @@ impl<N: StreamingNetwork> StreamController<N> {
             let landed = result
                 .as_ref()
                 .ok()
-                .map(|success| lander.land(success.ok.data.len() as u64));
-            // Real bytes first, then the release, so the pod total never dips.
-            if landed.is_some() {
-                reservation.release();
-            }
+                .map(|success| lander.land(success.ok.data.len() as u64, &reservation));
             (result, landed)
         };
 
@@ -1368,6 +1416,7 @@ impl PendingRequests {
             timeout_duration: timeout,
             spare_attempts,
             reservation,
+            pause_limit: None,
         }
     }
 
@@ -1375,6 +1424,23 @@ impl PendingRequests {
         self.timeout = Box::pin(tokio::time::sleep(timeout));
         self.timeout_duration = timeout;
         assert!(self.timeout.poll_unpin(ctx).is_pending()); // pass the context to wake
+    }
+
+    /// A lazy retry waits for paused workers for at most `MAX_IDLE_TIME` in
+    /// total, the same bound as a stream that waits for a paused slot.
+    fn may_wait_for_pause(&mut self, until: Instant) -> bool {
+        let limit = *self
+            .pause_limit
+            .get_or_insert_with(|| Instant::now() + MAX_IDLE_TIME);
+        until <= limit
+    }
+
+    fn wake_at(&mut self, until: Instant, ctx: &mut Context<'_>) {
+        self.timeout = Box::pin(tokio::time::sleep_until(until));
+        self.timeout_duration = until.saturating_duration_since(Instant::now());
+        if self.timeout.poll_unpin(ctx).is_ready() {
+            ctx.waker().wake_by_ref();
+        }
     }
 }
 
@@ -2260,9 +2326,8 @@ mod tests {
             .adaptive
             .is_some()
             .then(|| dataset_streams.join(&request.dataset_id));
-        let mut controller = StreamController::new(request, network, stream_index, 1)
-            .unwrap()
-            .with_pod(pod, share);
+        let mut controller =
+            StreamController::new_metered(request, network, stream_index, 1, pod, share).unwrap();
         let mut emissions = Vec::new();
         let mut error = None;
         let mut code = None;
@@ -2952,14 +3017,15 @@ mod tests {
         let scenario = adaptive_scenario(4, 4, u64::MAX);
         let network = ScriptedNetwork::new(scenario.build_chunks(), Vec::new(), Vec::new());
         let pod = Arc::new(PodBuffers::unmetered());
-        let mut controller = StreamController::new(
+        let mut controller = StreamController::new_metered(
             scenario.request(&scenario.streams[0], 0),
             network.clone(),
             0,
             1,
+            pod.clone(),
+            None,
         )
-        .unwrap()
-        .with_pod(pod.clone(), None);
+        .unwrap();
 
         controller.next().await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3061,14 +3127,15 @@ mod tests {
         queries.extend(vec![QueryEvent::Slow(5000); 20]);
         let network = ScriptedNetwork::new(scenario.build_chunks(), Vec::new(), queries);
         let pod = Arc::new(PodBuffers::new(0));
-        let mut controller = StreamController::new(
+        let mut controller = StreamController::new_metered(
             scenario.request(&scenario.streams[0], 0),
             network.clone(),
             0,
             1,
+            pod.clone(),
+            None,
         )
-        .unwrap()
-        .with_pod(pod.clone(), None);
+        .unwrap();
 
         let first = controller.next().await.unwrap().unwrap();
         let running = controller
@@ -3118,14 +3185,15 @@ mod tests {
             ],
         );
         let pod = Arc::new(PodBuffers::new(0));
-        let mut controller = StreamController::new(
+        let mut controller = StreamController::new_metered(
             scenario.request(&scenario.streams[0], 0),
             network.clone(),
             0,
             1,
+            pod.clone(),
+            None,
         )
-        .unwrap()
-        .with_pod(pod.clone(), None);
+        .unwrap();
 
         controller.next().await.unwrap().unwrap();
         let first_part = controller.next().await.unwrap().unwrap();
@@ -3133,6 +3201,103 @@ mod tests {
         assert!(
             pod.reserved() > 0,
             "the continuation in flight should reserve pod bytes"
+        );
+    }
+
+    /// With `lazy_lease`, a retry that meets a short worker pause waits for
+    /// the pause to end instead of failing the chunk.
+    #[tokio::test(start_paused = true)]
+    async fn a_lazy_retry_waits_for_a_short_worker_pause() {
+        let mut scenario = adaptive_scenario(1, 1, u64::MAX);
+        scenario.window.adaptive = None;
+        scenario.window.lazy_lease = true;
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            vec![FindWorkerEvent::Lease, FindWorkerEvent::ShortBackoff(300)],
+            vec![QueryEvent::Retriable, QueryEvent::Full],
+        );
+        let mut controller =
+            StreamController::new(scenario.request(&scenario.streams[0], 0), network, 0, 1)
+                .unwrap();
+
+        let data = controller.next().await.unwrap().unwrap();
+        assert_eq!(data, b"100:199".to_vec());
+        assert!(controller.next().await.is_none());
+    }
+
+    /// A pause past the wait bound still fails the chunk, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_lazy_retry_does_not_wait_for_a_long_worker_pause() {
+        let mut scenario = adaptive_scenario(1, 1, u64::MAX);
+        scenario.window.adaptive = None;
+        scenario.window.lazy_lease = true;
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            vec![FindWorkerEvent::Lease, FindWorkerEvent::LongBackoff],
+            vec![QueryEvent::Retriable, QueryEvent::Full],
+        );
+        let mut controller =
+            StreamController::new(scenario.request(&scenario.streams[0], 0), network, 0, 1)
+                .unwrap();
+
+        assert!(controller.next().await.unwrap().is_err());
+    }
+
+    /// Over its budget, a later slot keeps its first part and starts no eager
+    /// continuation. The stream still completes: the continuation starts when
+    /// the client takes the part.
+    #[tokio::test(start_paused = true)]
+    async fn an_eager_continuation_waits_for_the_budget() {
+        let scenario = adaptive_scenario(3, 3, 1);
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            Vec::new(),
+            vec![
+                QueryEvent::Slow(1000),
+                QueryEvent::Partial(50),
+                QueryEvent::Full,
+            ],
+        );
+        let mut controller = StreamController::new(
+            scenario.request(&scenario.streams[0], 0),
+            network.clone(),
+            0,
+            1,
+        )
+        .unwrap();
+
+        futures::future::poll_fn(|ctx| {
+            let _ = Pin::new(&mut controller).poll_next(ctx);
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        futures::future::poll_fn(|ctx| {
+            let _ = Pin::new(&mut controller).poll_next(ctx);
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let continued = network
+            .ok_ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, range)| *range == (250, 299));
+        assert!(!continued, "no eager continuation above the budget");
+
+        let mut results = Vec::new();
+        while let Some(item) = controller.next().await {
+            results.push(item.unwrap());
+        }
+        assert_eq!(
+            results,
+            [
+                b"100:199".to_vec(),
+                b"200:249".to_vec(),
+                b"250:299".to_vec(),
+                b"300:399".to_vec()
+            ]
         );
     }
 }
