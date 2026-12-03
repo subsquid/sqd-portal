@@ -82,8 +82,9 @@ pub struct StreamController<N: StreamingNetwork = NetworkClient> {
     window_full: bool,
     /// When the last poll returned, and whether it returned no data.
     last_return: Option<(Instant, bool)>,
-    /// Charges of results that this poll took from their tasks. They stay until
-    /// the next byte count includes the results, so the pod total never dips.
+    /// Pod charges of results that this poll took from their tasks. They stay
+    /// until the next byte count includes the results, so the pod total never
+    /// dips. The stream itself stops counting them when it takes them.
     taken_results: Vec<LandedBytes>,
 }
 
@@ -491,7 +492,10 @@ impl<N: StreamingNetwork> StreamController<N> {
                 // The slot holds the result from here, and the next byte count sees it.
                 let response = match response {
                     Ok((res, landed)) => {
-                        self.taken_results.extend(landed);
+                        if let Some(mut landed) = landed {
+                            landed.taken();
+                            self.taken_results.push(landed);
+                        }
                         res
                     }
                     Err(join_err) => {

@@ -284,7 +284,11 @@ impl ResultLander {
         charge.landed.fetch_add(bytes, Ordering::Relaxed);
         charge.pod.add_bytes(bytes as i64);
         charge.note_peak();
-        LandedBytes { charge, bytes }
+        LandedBytes {
+            charge,
+            bytes,
+            in_stream: true,
+        }
     }
 }
 
@@ -293,11 +297,25 @@ impl ResultLander {
 pub struct LandedBytes {
     charge: Arc<StreamCharge>,
     bytes: u64,
+    /// The stream counts the result in its landed bytes.
+    in_stream: bool,
+}
+
+impl LandedBytes {
+    /// The stream took the result into its window. The stream stops counting
+    /// it as landed now, so its peak counts the result once, in the window.
+    /// The pod keeps the charge until this value drops.
+    pub fn taken(&mut self) {
+        if self.in_stream {
+            self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
+            self.in_stream = false;
+        }
+    }
 }
 
 impl Drop for LandedBytes {
     fn drop(&mut self) {
-        self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.taken();
         self.charge.pod.add_bytes(-(self.bytes as i64));
     }
 }
@@ -609,6 +627,29 @@ mod tests {
 
         drop((first, second));
         assert_eq!(stream.peak(), 70);
+    }
+
+    #[test]
+    fn the_peak_counts_a_taken_result_once() {
+        let pod = Arc::new(PodBuffers::new(0));
+        let stream = StreamBytes::new(pod.clone());
+        let mut first = stream.lander().land(100);
+        let mut second = stream.lander().land(100);
+        assert_eq!(stream.peak(), 200);
+
+        // The next poll takes both, sends one and keeps the other in the window.
+        first.taken();
+        second.taken();
+        stream.set(100);
+        assert_eq!(stream.peak(), 200);
+        assert_eq!(
+            pod.bytes(),
+            300,
+            "the pod keeps the charge until the handoff ends"
+        );
+
+        drop((first, second));
+        assert_eq!(pod.bytes(), 100);
     }
 
     #[test]
