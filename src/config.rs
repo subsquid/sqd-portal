@@ -133,6 +133,9 @@ pub struct Config {
     #[serde(default)]
     pub congestion: CongestionConfig,
 
+    #[serde(default)]
+    pub adaptive_window: AdaptiveWindowConfig,
+
     #[serde(default = "default_sentry_dsn")]
     pub sentry_dsn: String,
 
@@ -224,6 +227,7 @@ impl Config {
 
     fn validate(&self) -> anyhow::Result<()> {
         self.congestion.validate()?;
+        self.adaptive_window.validate()?;
         if let Some(auth) = &self.auth {
             // Resolved and discarded: applying the deployment overrides is what
             // checks them, and reading the file is where a bad block should
@@ -388,6 +392,66 @@ impl Default for CongestionConfig {
             headroom_threshold: 0.95,
             priority_stride: 100,
             enabled: true,
+        }
+    }
+}
+
+/// The opt-in stream mode of the `adaptive` and `lazy_lease` request params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AdaptiveWindowConfig {
+    /// While false, the portal ignores both request params.
+    pub enabled: bool,
+    pub initial_window: usize,
+    /// The window limit of a stream that sends no `buffer_size`. Separate from
+    /// `max_buffer_size`, so it can go up without a change for fixed streams.
+    pub max_window: usize,
+    /// Buffered result bytes of one stream, plus an estimate for its queries in flight.
+    pub stream_budget_bytes: u64,
+    /// Buffered result bytes of all streams. Above it, adaptive streams keep one
+    /// slot and new adaptive streams get 529. Zero disables the check.
+    pub pod_budget_bytes: u64,
+    pub decrease_factor: f64,
+    /// Slots that all adaptive streams on one dataset share. Zero disables the check.
+    pub dataset_max_slots: usize,
+}
+
+impl AdaptiveWindowConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.initial_window >= 1,
+            "adaptive_window.initial_window must be >= 1, got {}",
+            self.initial_window
+        );
+        anyhow::ensure!(
+            self.initial_window <= self.max_window,
+            "adaptive_window.initial_window ({}) must not exceed adaptive_window.max_window ({})",
+            self.initial_window,
+            self.max_window
+        );
+        anyhow::ensure!(
+            self.stream_budget_bytes > 0,
+            "adaptive_window.stream_budget_bytes must be > 0"
+        );
+        anyhow::ensure!(
+            self.decrease_factor > 0.0 && self.decrease_factor < 1.0,
+            "adaptive_window.decrease_factor must be in (0.0, 1.0), got {}",
+            self.decrease_factor
+        );
+        Ok(())
+    }
+}
+
+impl Default for AdaptiveWindowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            initial_window: 10,
+            max_window: 400,
+            stream_budget_bytes: 512 * 1024 * 1024,
+            pod_budget_bytes: 2 * 1024 * 1024 * 1024,
+            decrease_factor: 0.75,
+            dataset_max_slots: 0,
         }
     }
 }
@@ -730,6 +794,21 @@ sqd_network:
     fn congestion_rejects_decrease_factor_of_one() {
         let config = CongestionConfig {
             decrease_factor: 1.0,
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn adaptive_window_default_is_valid() {
+        assert!(AdaptiveWindowConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn adaptive_window_rejects_initial_above_max() {
+        let config = AdaptiveWindowConfig {
+            initial_window: 20,
+            max_window: 10,
             ..Default::default()
         };
         assert!(config.validate().is_err());

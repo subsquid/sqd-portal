@@ -19,7 +19,9 @@ assumes, not knobs it owns.
 | P-STORED-RESULTS-PER-CHUNK | Buffered results per chunk slot (REQ-27) | 2 | 2 |
 | P-MAX-CHUNKS-PER-STREAM | Operator cap on chunks per stream (REQ-8) | unlimited | unlimited |
 | P-RESULT-MAX-SIZE | Max single worker-response size (REQ-27) | 250 MiB *(fixed)* | 250 MiB |
-| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **none — GAP-17** | ⚠ Draft; ratify via OQ-9 |
+| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **none — GAP-17**; opt-in streams only: `adaptive_window.pod_budget_bytes`, 2 GiB, off unless `adaptive_window.enabled` | ⚠ Draft; ratify via OQ-9 |
+| P-ADAPTIVE-WINDOW-MAX | ⚠ Window limit of an opt-in adaptive stream that sends no `buffer_size` (REQ-8, REQ-27) | 400, off by default | ⚠ Draft; ratify via OQ-9 |
+| P-STREAM-BYTES-BUDGET | ⚠ Buffered result bytes of one opt-in adaptive stream, with an estimate for its queries in flight (REQ-27) | 512 MiB, off by default | ⚠ Draft; ratify via OQ-9 |
 | P-NO-DATA-DELAY | Server-side delay before an empty beyond-frontier response (REQ-5) | 5 s *(fixed)* | 5 s |
 | P-RETRY-AFTER-MIN | Minimum retry hint on overload responses (REQ-20) | 1 s | 1 s |
 

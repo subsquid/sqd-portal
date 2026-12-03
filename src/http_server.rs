@@ -48,8 +48,9 @@ use crate::{
     hotblocks::{traceless_key, HeadMode, HotblocksHandle},
     network::{NetworkClient, NoWorker, NotReady},
     types::{
-        coded_response, error_body_response, error_response, ChunkId, DatasetId, ErrorBody,
-        ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest, RETRY_AFTER_FLOOR,
+        coded_response, error_body_response, error_response, AdaptiveParams, ChunkId, DatasetId,
+        ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
+        RETRY_AFTER_FLOOR,
     },
     utils::logging,
 };
@@ -1175,7 +1176,7 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
-        let buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
+        let requested_buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
             Some(Ok(0)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1183,7 +1184,7 @@ where
                 }
                 .into_response())
             }
-            Some(Ok(value)) => value,
+            Some(Ok(value)) => Some(value),
             Some(Err(e)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1191,8 +1192,12 @@ where
                 }
                 .into_response())
             }
-            None => config.default_buffer_size,
+            None => None,
         };
+
+        let (buffer_size, adaptive, lazy_lease) =
+            parse_window(&config, &params, requested_buffer_size)
+                .map_err(IntoResponse::into_response)?;
         let timeout_quantile = match params.get("timeout_quantile") {
             Some(value) => match value.parse() {
                 Ok(quantile) => quantile,
@@ -1264,7 +1269,54 @@ where
             compression,
             skip_parent_hash_validation: config.skip_parent_hash_validation,
             age_limit: paced.map(|paced| paced.age_limit),
+            adaptive,
+            lazy_lease,
         })
+    }
+}
+
+/// The window limit, the adaptive params and the `lazy_lease` flag of a stream.
+/// While the operator disables the feature, the portal does not read either
+/// param, so a bad value cannot fail a request that worked before.
+fn parse_window(
+    config: &Config,
+    params: &HashMap<String, String>,
+    requested_buffer_size: Option<usize>,
+) -> Result<(usize, Option<AdaptiveParams>, bool), RequestError> {
+    let adaptive_config = &config.adaptive_window;
+    if !adaptive_config.enabled {
+        let buffer_size = requested_buffer_size.unwrap_or(config.default_buffer_size);
+        return Ok((buffer_size, None, false));
+    }
+
+    let adaptive = parse_flag(params, "adaptive")?;
+    let lazy_lease = parse_flag(params, "lazy_lease")?;
+    if !adaptive {
+        let buffer_size = requested_buffer_size.unwrap_or(config.default_buffer_size);
+        return Ok((buffer_size, None, lazy_lease));
+    }
+
+    // The client `buffer_size` stays a hard limit of an adaptive stream.
+    let limit = requested_buffer_size
+        .unwrap_or(adaptive_config.max_window)
+        .min(adaptive_config.max_window);
+    let params = AdaptiveParams {
+        initial_window: adaptive_config.initial_window,
+        stream_budget_bytes: adaptive_config.stream_budget_bytes,
+        decrease_factor: adaptive_config.decrease_factor,
+        dataset_max_slots: adaptive_config.dataset_max_slots,
+    };
+    Ok((limit, Some(params), lazy_lease))
+}
+
+fn parse_flag(params: &HashMap<String, String>, param: &'static str) -> Result<bool, RequestError> {
+    match params.get(param).map(String::as_str) {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => Err(RequestError::InvalidParam {
+            param,
+            message: format!("{param} must be true or false, got {other:?}"),
+        }),
     }
 }
 
@@ -1565,6 +1617,81 @@ mod tests {
     use super::*;
     use crate::types::server_overloaded;
     use std::time::Duration;
+
+    fn config_with_adaptive(enabled: bool) -> Config {
+        let mut config: Config = serde_yaml::from_str(
+            "hostname: portal.example\nsqd_network:\n  datasets: https://example.invalid/d.yaml\n",
+        )
+        .unwrap();
+        config.adaptive_window.enabled = enabled;
+        config.adaptive_window.max_window = 400;
+        config.default_buffer_size = 10;
+        config
+    }
+
+    fn window(
+        config: &Config,
+        pairs: &[(&str, &str)],
+        buffer_size: Option<usize>,
+    ) -> (usize, bool, bool) {
+        let params = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let (limit, adaptive, lazy_lease) = parse_window(config, &params, buffer_size).unwrap();
+        (limit, adaptive.is_some(), lazy_lease)
+    }
+
+    #[test]
+    fn an_adaptive_stream_grows_up_to_the_operator_window_limit() {
+        let config = config_with_adaptive(true);
+        let adaptive = [("adaptive", "true")];
+
+        assert_eq!(window(&config, &adaptive, None), (400, true, false));
+        assert_eq!(
+            window(&config, &adaptive, Some(50)),
+            (50, true, false),
+            "the client buffer_size stays a hard limit"
+        );
+        assert_eq!(window(&config, &adaptive, Some(5000)), (400, true, false));
+        assert_eq!(
+            window(&config, &[("lazy_lease", "1")], None),
+            (10, false, true)
+        );
+    }
+
+    #[test]
+    fn the_params_change_nothing_while_the_operator_disables_them() {
+        let config = config_with_adaptive(false);
+        let both = [("adaptive", "true"), ("lazy_lease", "true")];
+        assert_eq!(window(&config, &both, None), (10, false, false));
+        assert_eq!(window(&config, &both, Some(30)), (30, false, false));
+
+        let malformed = [("adaptive", "yes"), ("lazy_lease", "maybe")];
+        assert_eq!(
+            window(&config, &malformed, None),
+            (10, false, false),
+            "a bad value must not fail a request while the feature is off"
+        );
+    }
+
+    #[test]
+    fn a_malformed_flag_fails_while_the_operator_enables_it() {
+        let config = config_with_adaptive(true);
+        let params = HashMap::from([("adaptive".to_owned(), "yes".to_owned())]);
+        assert!(parse_window(&config, &params, None).is_err());
+    }
+
+    #[test]
+    fn a_flag_param_takes_true_false_one_and_zero_only() {
+        let params = |value: &str| HashMap::from([("adaptive".to_owned(), value.to_owned())]);
+        assert!(parse_flag(&params("true"), "adaptive").unwrap());
+        assert!(parse_flag(&params("1"), "adaptive").unwrap());
+        assert!(!parse_flag(&params("false"), "adaptive").unwrap());
+        assert!(!parse_flag(&params("0"), "adaptive").unwrap());
+        assert!(!parse_flag(&HashMap::new(), "adaptive").unwrap());
+        assert!(parse_flag(&params("yes"), "adaptive").is_err());
+    }
 
     /// A server-side test can only see that a header is *on* the response — whether a
     /// browser hands it to JavaScript is decided by `access-control-expose-headers`, and
