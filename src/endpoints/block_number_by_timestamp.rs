@@ -605,6 +605,8 @@ fn build_request(
         compression: Compression::Gzip,
         skip_parent_hash_validation: false,
         age_limit: None,
+        adaptive: None,
+        lazy_lease: false,
     }
 }
 
