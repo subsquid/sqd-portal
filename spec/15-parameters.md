@@ -29,7 +29,7 @@ assumes, not knobs it owns.
 
 | Parameter | Role (where used) | Observed | Target |
 |---|---|---|---|
-| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds first-byte wait — an aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
+| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds the first-byte wait and, without congestion control, each body read — a worker that still sends is never cut. An aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
 | P-WORKER-CONNECT-TIMEOUT | Worker stream connect deadline — transport crate default, not operator-bound today (GAP-26) | 10 s | 10 s |
 | P-HOTBLOCKS-CONNECT-TIMEOUT | Real-time source connect deadline (REQ-22) | 1 s | 1 s |
 | P-HOTBLOCKS-READ-TIMEOUT | Real-time source per-read deadline; must stay < P-CLIENT-TIMEOUT (REQ-22, ADR-010). A replayed request spends it twice (ADR-015) | 20 s | 20 s |
@@ -47,11 +47,13 @@ assumes, not knobs it owns.
 |---|---|---|---|
 | P-MAX-QUERIES-PER-WORKER | Concurrent queries per worker (REQ-41) | 1 | 1 |
 | P-WORKER-BACKOFF | Default backoff when a worker asks to slow down (REQ-41) | 1000 ms | 1000 ms |
-| P-WORKER-ERROR-COOLDOWN | Avoidance window after a worker error (REQ-41, ADR-004) | 30 s | 30 s |
-| P-WORKER-TIMEOUT-COOLDOWN | Avoidance window after a worker timeout (REQ-41, ADR-004) | 300 s | 300 s |
+| P-WORKER-FIRST-COOLDOWN | First penalty after a worker error or timeout; doubles on each repeat up to the class cap, a success resets it (REQ-41, ADR-004) | 10 s *(fixed)* | 10 s |
+| P-WORKER-ERROR-COOLDOWN | Cap of the penalty after repeated worker errors (REQ-41, ADR-004) | 30 s | 30 s |
+| P-WORKER-TIMEOUT-COOLDOWN | Cap of the penalty after repeated worker timeouts (REQ-41, ADR-004) | 300 s | 300 s |
 | P-RETRIES-DEFAULT | Default extra attempts per chunk (REQ-41) | 1 | 1 |
 | P-TIMEOUT-QUANTILE | Quantile of recent durations that triggers a speculative retry | 0.5 | 0.5 |
 | P-MAX-IDLE-TIME | Max wait on a fully backed-off worker set before refusing as overload | 1 s *(fixed)* | 1 s |
+| P-BUSY-MAX-WAIT | Max wait of a slot whose every holder runs P-MAX-QUERIES-PER-WORKER before the stream ends as DATA-UNAVAILABLE | 5 s *(fixed)* | 5 s |
 
 ## Bandwidth regulation
 
