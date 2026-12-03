@@ -44,7 +44,9 @@ use tracing::{instrument, Instrument};
 
 use crate::{
     controller::{
-        budget::{AdaptiveWindow, DatasetShare, LandedBytes, PodBuffers, StreamBytes},
+        budget::{
+            AdaptiveWindow, DatasetShare, LandedBytes, PodBuffers, SlotReservation, StreamBytes,
+        },
         timeouts::TimeoutManager,
     },
     metrics::{self, FillBlockedBy, LimitedBy, RefusalReason},
@@ -132,6 +134,14 @@ struct PendingRequests {
     timeout_duration: Duration,
     /// Retries whose worker is not leased yet (`lazy_lease`).
     spare_attempts: usize,
+    /// Released by the first result that lands, or when the slot leaves this state.
+    reservation: Arc<SlotReservation>,
+}
+
+impl Drop for PendingRequests {
+    fn drop(&mut self) {
+        self.reservation.release();
+    }
 }
 
 struct PartialResult {
@@ -397,7 +407,8 @@ impl<N: StreamingNetwork> StreamController<N> {
             _ => return UpdateStatus::NotUpdated,
         }
 
-        match self.start_querying_chunk(slot.data_range.clone(), ctx) {
+        let reservation = self.slot_reservation();
+        match self.start_querying_chunk(slot.data_range.clone(), reservation, ctx) {
             Ok(s) => {
                 *slot = s;
                 UpdateStatus::Updated
@@ -639,6 +650,7 @@ impl<N: StreamingNetwork> StreamController<N> {
             );
         }
 
+        let reservation = pending.reservation.clone();
         for req in &mut pending.requests {
             if let WorkerRequest::NotStarted(worker) = req {
                 let is_speculative = running > 0;
@@ -646,7 +658,8 @@ impl<N: StreamingNetwork> StreamController<N> {
                     .lease
                     .take()
                     .expect("worker lease should only be used once");
-                let request = self.send_query(data_range, lease, is_speculative);
+                let request =
+                    self.send_query(data_range, lease, is_speculative, reservation.clone());
                 *req = WorkerRequest::Running(request);
                 pending.set_timeout(self.timeouts.current_timeout(), ctx);
                 break;
@@ -710,7 +723,8 @@ impl<N: StreamingNetwork> StreamController<N> {
                     read_range,
                     chunk_index: _,
                 } = response;
-                let slot = match self.start_querying_chunk(next_data_range, ctx) {
+                let reservation = self.slot_reservation();
+                let slot = match self.start_querying_chunk(next_data_range, reservation, ctx) {
                     Ok(slot) => slot,
                     Err(err) => {
                         let (slot, e) = *err;
@@ -797,7 +811,8 @@ impl<N: StreamingNetwork> StreamController<N> {
                 let (response, next_data_range) =
                     into_partial_continuation(slot.data_range, partial);
                 chunk_slot.buffered.push_back(response);
-                let next_slot = match self.start_querying_chunk(next_data_range, ctx) {
+                let reservation = self.slot_reservation();
+                let next_slot = match self.start_querying_chunk(next_data_range, reservation, ctx) {
                     Ok(slot) => slot,
                     Err(err) => {
                         let (slot, e) = *err;
@@ -819,16 +834,13 @@ impl<N: StreamingNetwork> StreamController<N> {
     }
 
     fn try_fill_slots(&mut self, ctx: &mut Context<'_>) {
-        let (mut in_flight, stored_slots) = self.window_counts();
-        let estimate = self.result_size_estimate(stored_slots);
-        self.reserve_in_flight(in_flight, estimate);
-
         if self.buffer.back().is_some_and(ChunkSlot::is_paused) {
             // Either the amount of compute units is low or the network is overloaded.
             // Don't send new queries until the existing ones complete.
             return;
         }
         let window_size = self.window_size();
+        let estimate = self.result_size_estimate();
         while self.buffer.len() < window_size
             && self
                 .request
@@ -838,9 +850,9 @@ impl<N: StreamingNetwork> StreamController<N> {
             if self.past_age_limit() {
                 break;
             }
-            if !self.within_budget(in_flight, estimate) {
+            let Some(reservation) = self.claim_for_fill(estimate) else {
                 break;
-            }
+            };
             let Some(chunk) = self.next_chunk.take() else {
                 break;
             };
@@ -851,14 +863,13 @@ impl<N: StreamingNetwork> StreamController<N> {
                     chunk,
                     chunk_index: next_index,
                 },
+                reservation,
                 ctx,
             ) {
                 Ok(slot) => {
                     let paused = slot.is_paused();
                     self.buffer.push_back(ChunkSlot::new(slot));
                     self.next_chunk = self.get_next_chunk(&chunk);
-                    in_flight += 1;
-                    self.reserve_in_flight(in_flight, estimate);
                     if paused {
                         break;
                     }
@@ -905,64 +916,58 @@ impl<N: StreamingNetwork> StreamController<N> {
         }
     }
 
-    /// Slots that wait for a query result, a continuation included, and slots
-    /// that hold a result. Counted only for an adaptive stream.
-    fn window_counts(&self) -> (usize, usize) {
-        if self.window.is_none() {
-            return (0, 0);
-        }
-
-        let slots = self.buffer.data();
-        let in_flight = slots.iter().filter(|slot| slot.awaits_result()).count();
-        let stored = slots
-            .iter()
-            .filter(|slot| slot.stored_result_count() > 0)
-            .count();
-        (in_flight, stored)
-    }
-
-    /// Reserves pod bytes for the queries in flight whose result has not
-    /// landed yet, so that other streams see them. Only adaptive streams reserve.
-    fn reserve_in_flight(&self, in_flight: usize, estimate: u64) {
-        if self.window.is_none() {
-            return;
-        }
-        let not_landed = in_flight.saturating_sub(self.buffered.landed_results());
-        self.buffered.reserve(not_landed, estimate);
-    }
-
-    /// Whether one more chunk fits the byte budgets. A stream with an empty
-    /// window always starts one, or a dense stream never makes progress.
-    fn within_budget(&self, in_flight: usize, estimate: u64) -> bool {
+    /// Claims the bytes of one more chunk before its query starts. A stream
+    /// with an empty window claims even above the budgets, or a dense stream
+    /// never makes progress. `None`: a budget is full.
+    fn claim_for_fill(&self, estimate: u64) -> Option<Arc<SlotReservation>> {
         let Some(window) = &self.window else {
-            return true;
+            return Some(self.buffered.no_reservation());
         };
-        if self.buffer.len() == 0 {
-            return true;
-        }
 
-        if !self.buffered.pod().fits(estimate) {
-            metrics::report_fill_blocked(FillBlockedBy::PodBudget);
-            return false;
-        }
-
-        let reserved = (in_flight as u64 + 1) * estimate;
-        if self.buffered.held() + reserved > window.stream_budget() {
+        let empty = self.buffer.len() == 0;
+        let over_stream_budget = self.buffered.committed() + estimate > window.stream_budget();
+        if over_stream_budget && !empty {
             metrics::report_fill_blocked(FillBlockedBy::StreamBudget);
-            return false;
+            return None;
         }
 
-        true
+        let reservation = self.buffered.claim(estimate, empty);
+        if reservation.is_none() {
+            metrics::report_fill_blocked(FillBlockedBy::PodBudget);
+        }
+        reservation
+    }
+
+    /// The reservation of a query in a slot that the window already holds: a
+    /// continuation, or a new try after a wait for workers. The slot is
+    /// already in the window, so the claim does not wait for the budget.
+    fn slot_reservation(&self) -> Arc<SlotReservation> {
+        if self.window.is_none() {
+            return self.buffered.no_reservation();
+        }
+        self.buffered
+            .claim(self.result_size_estimate(), true)
+            .expect("a forced claim always succeeds")
     }
 
     /// The bytes a result in flight will add: the larger of the mean delivered
     /// result and the mean result that waits in the window now.
-    fn result_size_estimate(&self, stored_slots: usize) -> u64 {
+    fn result_size_estimate(&self) -> u64 {
+        if self.window.is_none() {
+            return 0;
+        }
+
         let delivered = self
             .stats
             .response_bytes
             .checked_div(self.stats.chunks_downloaded)
             .unwrap_or(0);
+        let stored_slots = self
+            .buffer
+            .data()
+            .iter()
+            .filter(|slot| slot.stored_result_count() > 0)
+            .count();
         let stored = self
             .buffered
             .held()
@@ -1022,6 +1027,7 @@ impl<N: StreamingNetwork> StreamController<N> {
     fn start_querying_chunk(
         &mut self,
         range: DataRange,
+        reservation: Arc<SlotReservation>,
         ctx: &mut Context<'_>,
     ) -> Result<Slot, Box<(Slot, SendQueryError)>> {
         let block_range = self
@@ -1045,6 +1051,7 @@ impl<N: StreamingNetwork> StreamController<N> {
                         leases,
                         self.timeouts.current_timeout(),
                         spare,
+                        reservation,
                     )),
                 };
                 self.poll_slot(&mut slot, ctx);
@@ -1102,6 +1109,7 @@ impl<N: StreamingNetwork> StreamController<N> {
         range: &DataRange,
         lease: WorkerLease,
         is_speculative: bool,
+        reservation: Arc<SlotReservation>,
     ) -> RunningWorkerRequest {
         tracing::debug!(
             "Sending {}query for chunk {} ({}-{}) to worker {}",
@@ -1142,6 +1150,10 @@ impl<N: StreamingNetwork> StreamController<N> {
                 .as_ref()
                 .ok()
                 .map(|success| lander.land(success.ok.data.len() as u64));
+            // Real bytes first, then the release, so the pod total never dips.
+            if landed.is_some() {
+                reservation.release();
+            }
             (result, landed)
         };
 
@@ -1233,14 +1245,6 @@ impl ChunkSlot {
         (buffered + active) as u64
     }
 
-    /// A query or its continuation runs, or waits for a worker. The slot can
-    /// hold buffered parts at the same time.
-    fn awaits_result(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|slot| !slot.state.has_stored_response())
-    }
-
     fn can_buffer_terminal_response(&self, max_stored_results: usize) -> bool {
         self.buffered.len() < max_stored_results
     }
@@ -1318,6 +1322,7 @@ impl PendingRequests {
         leases: impl IntoIterator<Item = WorkerLease>,
         timeout: Duration,
         spare_attempts: usize,
+        reservation: Arc<SlotReservation>,
     ) -> Self {
         Self {
             requests: leases
@@ -1332,6 +1337,7 @@ impl PendingRequests {
             timeout: Box::pin(tokio::time::sleep(timeout)),
             timeout_duration: timeout,
             spare_attempts,
+            reservation,
         }
     }
 
@@ -2572,6 +2578,7 @@ mod tests {
                     .map(|_| WorkerLease::for_tests(PeerId::random())),
                 Duration::from_secs(1),
                 0,
+                StreamBytes::new(Arc::new(PodBuffers::unmetered())).no_reservation(),
             );
             pending.requests = errors
                 .into_iter()
@@ -3015,18 +3022,6 @@ mod tests {
         assert!(controller.next().await.is_none());
     }
 
-    /// A slot with a buffered part and a running continuation still waits for
-    /// a result, so the budget counts the continuation.
-    #[test]
-    fn a_slot_with_a_buffered_part_and_a_continuation_awaits_a_result() {
-        let mut chunk_slot = ChunkSlot::new(slot(RequestState::NoWorkers));
-        chunk_slot.buffered.push_back(buffered_response());
-        assert!(chunk_slot.awaits_result());
-
-        chunk_slot.active = Some(slot(RequestState::Done(Ok(b"data".to_vec().into()))));
-        assert!(!chunk_slot.awaits_result());
-    }
-
     /// Once result sizes are known, an adaptive stream reserves pod bytes for
     /// its queries in flight, so other streams see them before they land.
     #[tokio::test(start_paused = true)]
@@ -3051,7 +3046,47 @@ mod tests {
             "slow queries in flight should reserve pod bytes"
         );
 
+        // The queries land while the client does not read: each landed result
+        // releases its own reservation, and nothing writes it back.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(pod.reserved(), 0);
+        assert!(pod.bytes() > 0);
+
         drop(controller);
         assert_eq!(pod.reserved(), 0);
+        assert_eq!(pod.bytes(), 0);
+    }
+
+    /// A continuation claims its own reservation while its slot holds the
+    /// first part.
+    #[tokio::test(start_paused = true)]
+    async fn a_continuation_reserves_pod_bytes() {
+        let scenario = adaptive_scenario(2, 1, u64::MAX);
+        let network = ScriptedNetwork::new(
+            scenario.build_chunks(),
+            Vec::new(),
+            vec![
+                QueryEvent::Full,
+                QueryEvent::Partial(50),
+                QueryEvent::Slow(5000),
+            ],
+        );
+        let pod = Arc::new(PodBuffers::new(0));
+        let mut controller = StreamController::new(
+            scenario.request(&scenario.streams[0], 0),
+            network.clone(),
+            0,
+            1,
+        )
+        .unwrap()
+        .with_pod(pod.clone(), None);
+
+        controller.next().await.unwrap().unwrap();
+        let first_part = controller.next().await.unwrap().unwrap();
+        assert_eq!(first_part, b"200:249".to_vec());
+        assert!(
+            pod.reserved() > 0,
+            "the continuation in flight should reserve pod bytes"
+        );
     }
 }

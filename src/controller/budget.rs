@@ -72,13 +72,34 @@ impl PodBuffers {
         self.budget > 0 && self.committed() > self.budget
     }
 
-    /// Whether `extra` more bytes keep the pod within its budget.
-    pub fn fits(&self, extra: u64) -> bool {
-        self.budget == 0 || self.committed() + extra <= self.budget
-    }
-
     fn committed(&self) -> u64 {
         self.bytes() + self.reserved()
+    }
+
+    /// Adds `bytes` to the reserved total if the pod stays within its budget,
+    /// or always when `forced`. One compare-and-swap decides, so two streams
+    /// cannot claim the same remaining budget.
+    fn claim(&self, bytes: u64, forced: bool) -> bool {
+        let reserved = self.reserved.inner();
+        let mut current = reserved.load(Ordering::Relaxed);
+        loop {
+            let committed = self.bytes() + current.max(0) as u64;
+            let over = self.budget > 0 && committed + bytes > self.budget;
+            if over && !forced {
+                return false;
+            }
+
+            let claimed = current + bytes as i64;
+            match reserved.compare_exchange_weak(
+                current,
+                claimed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
@@ -93,10 +114,8 @@ struct StreamCharge {
     held: AtomicU64,
     /// Results in finished query tasks that the stream has not polled yet.
     landed: AtomicU64,
-    landed_results: AtomicUsize,
+    /// The sum of the stream's open slot reservations.
     reserved: AtomicU64,
-    /// What one query in flight reserves.
-    slot_estimate: AtomicU64,
     peak: AtomicU64,
 }
 
@@ -104,19 +123,6 @@ impl StreamCharge {
     fn note_peak(&self) {
         let total = self.held.load(Ordering::Relaxed) + self.landed.load(Ordering::Relaxed);
         self.peak.fetch_max(total, Ordering::Relaxed);
-    }
-
-    /// A query landed, so its reservation becomes real bytes.
-    fn release_one_reservation(&self) {
-        let estimate = self.slot_estimate.load(Ordering::Relaxed);
-        let released =
-            self.reserved
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
-                    Some(reserved.saturating_sub(estimate))
-                });
-        if let Ok(old) = released {
-            move_total(&self.pod.reserved, old, old.saturating_sub(estimate));
-        }
     }
 }
 
@@ -129,9 +135,7 @@ impl StreamBytes {
             pod,
             held: AtomicU64::new(0),
             landed: AtomicU64::new(0),
-            landed_results: AtomicUsize::new(0),
             reserved: AtomicU64::new(0),
-            slot_estimate: AtomicU64::new(0),
             peak: AtomicU64::new(0),
         }))
     }
@@ -143,25 +147,41 @@ impl StreamBytes {
         self.0.note_peak();
     }
 
-    /// Reserves `estimate` bytes for each of `slots` queries in flight.
-    pub fn reserve(&self, slots: usize, estimate: u64) {
-        self.0.slot_estimate.store(estimate, Ordering::Relaxed);
-        let bytes = slots as u64 * estimate;
-        let old = self.0.reserved.swap(bytes, Ordering::Relaxed);
-        move_total(&self.0.pod.reserved, old, bytes);
+    /// Claims `bytes` for the query of one slot, before the query starts.
+    /// `forced`: claim even above the pod budget. `None`: the pod is full.
+    pub fn claim(&self, bytes: u64, forced: bool) -> Option<Arc<SlotReservation>> {
+        if !self.0.pod.claim(bytes, forced) {
+            return None;
+        }
+        self.0.reserved.fetch_add(bytes, Ordering::Relaxed);
+        Some(Arc::new(SlotReservation {
+            charge: self.0.clone(),
+            bytes: AtomicU64::new(bytes),
+        }))
+    }
+
+    /// A reservation of zero bytes, for a stream that does not reserve.
+    pub fn no_reservation(&self) -> Arc<SlotReservation> {
+        Arc::new(SlotReservation {
+            charge: self.0.clone(),
+            bytes: AtomicU64::new(0),
+        })
     }
 
     pub fn held(&self) -> u64 {
         self.0.held.load(Ordering::Relaxed)
     }
 
+    /// Window bytes, landed bytes and open reservations of the stream.
+    pub fn committed(&self) -> u64 {
+        self.held()
+            + self.0.landed.load(Ordering::Relaxed)
+            + self.0.reserved.load(Ordering::Relaxed)
+    }
+
     /// The peak of the window bytes plus the landed bytes.
     pub fn peak(&self) -> u64 {
         self.0.peak.load(Ordering::Relaxed)
-    }
-
-    pub fn landed_results(&self) -> usize {
-        self.0.landed_results.load(Ordering::Relaxed)
     }
 
     pub fn pod(&self) -> &Arc<PodBuffers> {
@@ -177,7 +197,31 @@ impl StreamBytes {
 impl Drop for StreamBytes {
     fn drop(&mut self) {
         self.set(0);
-        self.reserve(0, 0);
+    }
+}
+
+/// The bytes that one slot claimed for its query. Each attempt of the slot
+/// holds it, and the first result that lands releases it. A later release,
+/// from a hedged attempt or from the end of the slot, releases nothing.
+pub struct SlotReservation {
+    charge: Arc<StreamCharge>,
+    bytes: AtomicU64,
+}
+
+impl SlotReservation {
+    pub fn release(&self) {
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        if bytes == 0 {
+            return;
+        }
+        self.charge.reserved.fetch_sub(bytes, Ordering::Relaxed);
+        move_total(&self.charge.pod.reserved, bytes, 0);
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -189,10 +233,8 @@ impl ResultLander {
     pub fn land(self, bytes: u64) -> LandedBytes {
         let charge = self.0;
         charge.landed.fetch_add(bytes, Ordering::Relaxed);
-        charge.landed_results.fetch_add(1, Ordering::Relaxed);
         move_total(&charge.pod.bytes, 0, bytes);
         charge.note_peak();
-        charge.release_one_reservation();
         LandedBytes { charge, bytes }
     }
 }
@@ -207,7 +249,6 @@ pub struct LandedBytes {
 impl Drop for LandedBytes {
     fn drop(&mut self) {
         self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
-        self.charge.landed_results.fetch_sub(1, Ordering::Relaxed);
         move_total(&self.charge.pod.bytes, self.bytes, 0);
     }
 }
@@ -393,39 +434,81 @@ mod tests {
     }
 
     #[test]
-    fn reservations_of_several_streams_count_against_the_pod() {
+    fn a_claim_fails_when_the_pod_is_full_unless_forced() {
         let pod = Arc::new(PodBuffers::new(100));
         let a = StreamBytes::new(pod.clone());
         let b = StreamBytes::new(pod.clone());
 
-        a.reserve(4, 10);
-        assert!(pod.fits(60));
-        b.reserve(4, 10);
-        assert!(!pod.fits(30), "the reservations of both streams count");
+        let first = a.claim(60, false).expect("fits");
+        assert!(
+            b.claim(60, false).is_none(),
+            "the claim of the other stream counts"
+        );
+        let forced = b.claim(60, true).expect("a forced claim always succeeds");
+        assert_eq!(pod.reserved(), 120);
+        assert_eq!(b.committed(), 60);
 
-        drop(a);
-        drop(b);
+        drop((first, forced));
+        assert_eq!(pod.reserved(), 0);
+        assert_eq!(b.committed(), 0);
+    }
+
+    #[test]
+    fn concurrent_claims_never_share_the_remaining_budget() {
+        for _ in 0..200 {
+            let pod = Arc::new(PodBuffers::new(100));
+            let barrier = std::sync::Barrier::new(8);
+            let granted = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let stream = StreamBytes::new(pod.clone());
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let claim = stream.claim(30, false);
+                            let granted = claim.is_some();
+                            std::mem::forget(claim);
+                            granted
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .filter(|&granted| granted)
+                    .count()
+            });
+            assert_eq!(granted, 3, "only 3 claims of 30 fit a budget of 100");
+        }
+    }
+
+    #[test]
+    fn a_slot_reservation_is_released_once() {
+        let pod = Arc::new(PodBuffers::new(0));
+        let stream = StreamBytes::new(pod.clone());
+        let chunk_a = stream.claim(50, false).unwrap();
+        let chunk_b = stream.claim(50, false).unwrap();
+
+        // Both hedged attempts of chunk A land.
+        chunk_a.release();
+        chunk_a.release();
+        assert_eq!(pod.reserved(), 50, "chunk B keeps its reservation");
+
+        drop(chunk_b);
         assert_eq!(pod.reserved(), 0);
     }
 
     #[test]
-    fn a_landed_result_replaces_its_reservation_until_it_is_dropped() {
+    fn a_landed_result_is_charged_until_it_is_dropped() {
         let pod = Arc::new(PodBuffers::new(0));
         let stream = StreamBytes::new(pod.clone());
-        stream.reserve(2, 50);
 
         let landed = stream.lander().land(40);
         assert_eq!(pod.bytes(), 40);
-        assert_eq!(
-            pod.reserved(),
-            50,
-            "one of the two reservations is released"
-        );
-        assert_eq!(stream.landed_results(), 1);
+        assert_eq!(stream.committed(), 40);
 
         drop(landed);
         assert_eq!(pod.bytes(), 0);
-        assert_eq!(stream.landed_results(), 0);
     }
 
     #[test]
@@ -448,7 +531,7 @@ mod tests {
         let stream = StreamBytes::new(pod.clone());
         stream.set(u64::MAX / 4);
         assert!(!pod.over_budget());
-        assert!(pod.fits(u64::MAX / 4));
+        assert!(stream.claim(u64::MAX / 4, false).is_some());
     }
 
     #[test]
