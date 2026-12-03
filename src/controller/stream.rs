@@ -82,6 +82,9 @@ pub struct StreamController<N: StreamingNetwork = NetworkClient> {
     window_full: bool,
     /// When the last poll returned, and whether it returned no data.
     last_return: Option<(Instant, bool)>,
+    /// Charges of results that this poll took from their tasks. They stay until
+    /// the next byte count includes the results, so the pod total never dips.
+    taken_results: Vec<LandedBytes>,
 }
 
 #[derive(Clone)]
@@ -257,6 +260,7 @@ impl<N: StreamingNetwork> StreamController<N> {
             dataset_share: None,
             window_full: false,
             last_return: None,
+            taken_results: Vec::new(),
         })
     }
 
@@ -342,6 +346,7 @@ impl<N: StreamingNetwork> StreamController<N> {
     fn refresh_buffered_bytes(&mut self) {
         let bytes = self.buffer.data().iter().map(ChunkSlot::stored_bytes).sum();
         self.buffered.set(bytes);
+        self.taken_results.clear();
     }
 
     fn adapt_window(&mut self, result: &Poll<Option<Result<ResponseChunk, RequestError>>>) {
@@ -485,7 +490,10 @@ impl<N: StreamingNetwork> StreamController<N> {
 
                 // The slot holds the result from here, and the next byte count sees it.
                 let response = match response {
-                    Ok((res, _landed)) => res,
+                    Ok((res, landed)) => {
+                        self.taken_results.extend(landed);
+                        res
+                    }
                     Err(join_err) => {
                         tracing::error!(
                             "Worker query task failed in {}ms for {}: {}",
@@ -841,6 +849,7 @@ impl<N: StreamingNetwork> StreamController<N> {
         }
         let window_size = self.window_size();
         let estimate = self.result_size_estimate();
+        self.raise_reservations(estimate);
         while self.buffer.len() < window_size
             && self
                 .request
@@ -948,6 +957,23 @@ impl<N: StreamingNetwork> StreamController<N> {
         self.buffered
             .claim(self.result_size_estimate(), true)
             .expect("a forced claim always succeeds")
+    }
+
+    /// Prices the queries in flight with the current estimate, so queries that
+    /// started before the stream knew a result size count against the budgets.
+    fn raise_reservations(&self, estimate: u64) {
+        if self.window.is_none() || estimate == 0 {
+            return;
+        }
+        for chunk_slot in self.buffer.data() {
+            if let Some(Slot {
+                state: RequestState::Pending(pending),
+                ..
+            }) = &chunk_slot.active
+            {
+                pending.reservation.raise_to(estimate);
+            }
+        }
     }
 
     /// The bytes a result in flight will add: the larger of the mean delivered
@@ -3040,10 +3066,26 @@ mod tests {
         .unwrap()
         .with_pod(pod.clone(), None);
 
-        controller.next().await.unwrap().unwrap();
-        assert!(
-            pod.reserved() > 0,
-            "slow queries in flight should reserve pod bytes"
+        let first = controller.next().await.unwrap().unwrap();
+        let running = controller
+            .buffer
+            .data()
+            .iter()
+            .filter(|chunk_slot| {
+                matches!(
+                    chunk_slot.active,
+                    Some(Slot {
+                        state: RequestState::Pending(_),
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert!(running > 3, "the first fill and the refill both run");
+        assert_eq!(
+            pod.reserved(),
+            running as u64 * first.len() as u64,
+            "queries of the first fill are priced once the size is known"
         );
 
         // The queries land while the client does not read: each landed result

@@ -26,9 +26,14 @@ use crate::{
 const SHRINK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Result bytes that all streams of the pod hold, and the bytes that adaptive
-/// streams reserve for their queries in flight. Each total is one atomic, and
-/// its metric reads that same atomic.
+/// streams reserve for their queries in flight.
+///
+/// Admission and claims read only `committed`, the sum of both, as one atomic.
+/// Two separate reads could miss a result that lands between them. A result
+/// adds its bytes before it releases its reservation, so `committed` never
+/// dips during the handoff.
 pub struct PodBuffers {
+    committed: Gauge,
     bytes: Gauge,
     reserved: Gauge,
     /// Zero: no budget.
@@ -39,16 +44,17 @@ impl PodBuffers {
     /// A meter with its own totals.
     pub fn new(budget: u64) -> Self {
         Self {
+            committed: Gauge::default(),
             bytes: Gauge::default(),
             reserved: Gauge::default(),
             budget,
         }
     }
 
-    /// The pod meter: the `stream_buffered_bytes` and `stream_reserved_bytes`
-    /// metrics read its totals.
+    /// The pod meter, whose totals the `stream_*_bytes` metrics read.
     pub fn published(budget: u64) -> Self {
         Self {
+            committed: metrics::COMMITTED_BYTES.clone(),
             bytes: metrics::BUFFERED_BYTES.clone(),
             reserved: metrics::RESERVED_BYTES.clone(),
             budget,
@@ -68,44 +74,58 @@ impl PodBuffers {
         self.reserved.get().max(0) as u64
     }
 
+    pub fn committed(&self) -> u64 {
+        self.committed.get().max(0) as u64
+    }
+
     pub fn over_budget(&self) -> bool {
         self.budget > 0 && self.committed() > self.budget
     }
 
-    fn committed(&self) -> u64 {
-        self.bytes() + self.reserved()
+    fn add_bytes(&self, delta: i64) {
+        self.committed.inc_by(delta);
+        self.bytes.inc_by(delta);
     }
 
-    /// Adds `bytes` to the reserved total if the pod stays within its budget,
+    fn add_reserved(&self, delta: i64) {
+        self.committed.inc_by(delta);
+        self.reserved.inc_by(delta);
+    }
+
+    /// Adds `bytes` to the committed total if the pod stays within its budget,
     /// or always when `forced`. One compare-and-swap decides, so two streams
     /// cannot claim the same remaining budget.
     fn claim(&self, bytes: u64, forced: bool) -> bool {
-        let reserved = self.reserved.inner();
-        let mut current = reserved.load(Ordering::Relaxed);
+        let committed = self.committed.inner();
+        let mut current = committed.load(Ordering::Relaxed);
         loop {
-            let committed = self.bytes() + current.max(0) as u64;
-            let over = self.budget > 0 && committed + bytes > self.budget;
+            let over = self.budget > 0 && current.max(0) as u64 + bytes > self.budget;
             if over && !forced {
                 return false;
             }
 
             let claimed = current + bytes as i64;
-            match reserved.compare_exchange_weak(
+            match committed.compare_exchange_weak(
                 current,
                 claimed,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => break,
                 Err(actual) => current = actual,
             }
         }
+        self.reserved.inc_by(bytes as i64);
+        true
     }
 }
 
-fn move_total(gauge: &Gauge, from: u64, to: u64) {
-    gauge.inc_by(to as i64 - from as i64);
+fn delta(from: u64, to: u64) -> i64 {
+    to as i64 - from as i64
 }
+
+/// The value of a released [`SlotReservation`], so a late raise cannot reopen it.
+const RELEASED: u64 = u64::MAX;
 
 /// The bytes of one stream, shared with its query tasks.
 struct StreamCharge {
@@ -143,7 +163,7 @@ impl StreamBytes {
     /// Sets the bytes of the results in the window.
     pub fn set(&self, bytes: u64) {
         let old = self.0.held.swap(bytes, Ordering::Relaxed);
-        move_total(&self.0.pod.bytes, old, bytes);
+        self.0.pod.add_bytes(delta(old, bytes));
         self.0.note_peak();
     }
 
@@ -205,17 +225,46 @@ impl Drop for StreamBytes {
 /// from a hedged attempt or from the end of the slot, releases nothing.
 pub struct SlotReservation {
     charge: Arc<StreamCharge>,
+    /// [`RELEASED`] after the release.
     bytes: AtomicU64,
 }
 
 impl SlotReservation {
     pub fn release(&self) {
-        let bytes = self.bytes.swap(0, Ordering::Relaxed);
-        if bytes == 0 {
+        let bytes = self.bytes.swap(RELEASED, Ordering::Relaxed);
+        if bytes == RELEASED || bytes == 0 {
             return;
         }
         self.charge.reserved.fetch_sub(bytes, Ordering::Relaxed);
-        move_total(&self.charge.pod.reserved, bytes, 0);
+        self.charge.pod.add_reserved(-(bytes as i64));
+    }
+
+    /// Raises an open reservation to `estimate`, so a query that started with
+    /// a smaller estimate, such as the zero of the first fill, is priced like
+    /// the next one. The query already runs, so the budget does not apply.
+    pub fn raise_to(&self, estimate: u64) {
+        let mut current = self.bytes.load(Ordering::Relaxed);
+        while current != RELEASED && current < estimate {
+            // Charge first: a release in between then subtracts the raised value.
+            let extra = estimate - current;
+            self.charge.reserved.fetch_add(extra, Ordering::Relaxed);
+            self.charge.pod.add_reserved(extra as i64);
+
+            let raised = self.bytes.compare_exchange(
+                current,
+                estimate,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            match raised {
+                Ok(_) => return,
+                Err(actual) => {
+                    self.charge.reserved.fetch_sub(extra, Ordering::Relaxed);
+                    self.charge.pod.add_reserved(-(extra as i64));
+                    current = actual;
+                }
+            }
+        }
     }
 }
 
@@ -233,7 +282,7 @@ impl ResultLander {
     pub fn land(self, bytes: u64) -> LandedBytes {
         let charge = self.0;
         charge.landed.fetch_add(bytes, Ordering::Relaxed);
-        move_total(&charge.pod.bytes, 0, bytes);
+        charge.pod.add_bytes(bytes as i64);
         charge.note_peak();
         LandedBytes { charge, bytes }
     }
@@ -249,7 +298,7 @@ pub struct LandedBytes {
 impl Drop for LandedBytes {
     fn drop(&mut self) {
         self.charge.landed.fetch_sub(self.bytes, Ordering::Relaxed);
-        move_total(&self.charge.pod.bytes, self.bytes, 0);
+        self.charge.pod.add_bytes(-(self.bytes as i64));
     }
 }
 
@@ -480,6 +529,43 @@ mod tests {
             });
             assert_eq!(granted, 3, "only 3 claims of 30 fit a budget of 100");
         }
+    }
+
+    #[test]
+    fn a_landed_result_never_lowers_the_committed_total_during_the_handoff() {
+        let pod = Arc::new(PodBuffers::new(0));
+        let stream = StreamBytes::new(pod.clone());
+        let reservation = stream.claim(40, false).unwrap();
+        assert_eq!(pod.committed(), 40);
+
+        let landed = stream.lander().land(40);
+        assert_eq!(pod.committed(), 80, "the bytes come before the release");
+        reservation.release();
+        assert_eq!(pod.committed(), 40);
+
+        drop(landed);
+        assert_eq!(pod.committed(), 0);
+    }
+
+    #[test]
+    fn a_raise_prices_an_open_reservation_but_not_a_released_one() {
+        let pod = Arc::new(PodBuffers::new(100));
+        let stream = StreamBytes::new(pod.clone());
+        let running = stream.claim(0, false).unwrap();
+        let done = stream.claim(0, false).unwrap();
+        done.release();
+
+        running.raise_to(70);
+        done.raise_to(70);
+        assert_eq!(pod.reserved(), 70);
+        assert_eq!(stream.committed(), 70);
+
+        running.raise_to(30);
+        assert_eq!(pod.reserved(), 70, "a raise never lowers a reservation");
+
+        running.release();
+        assert_eq!(pod.reserved(), 0);
+        assert_eq!(pod.committed(), 0);
     }
 
     #[test]

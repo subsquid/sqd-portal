@@ -248,8 +248,6 @@ lazy_static::lazy_static! {
     pub static ref STREAM_BLOCKS_PER_SECOND: Family<Labels, Histogram> =
         Family::new_with_constructor(|| Histogram::new(exponential_buckets(1., 3.0, 20)));
     pub static ref STREAM_THROTTLED_RATIO: Histogram = Histogram::new(iter::empty());
-    pub static ref BUFFERED_BYTES: Gauge = Default::default();
-    pub static ref RESERVED_BYTES: Gauge = Default::default();
     static ref STREAM_PEAK_BUFFERED_BYTES: Family<Labels, Histogram> =
         Family::new_with_constructor(|| Histogram::new(exponential_buckets(65536., 2.0, 16)));
     static ref STREAM_PEAK_WINDOW: Histogram = Histogram::new(buckets(1., 12));
@@ -300,6 +298,15 @@ lazy_static::lazy_static! {
     // TODO: add metrics for procedure durations
     static ref MUTEX_HELD_NANOS: Family<Labels, Counter> = Default::default();
     static ref MUTEXES_EXISTING: Family<Labels, Gauge> = Default::default();
+}
+
+// A separate block: one more entry in the block above exceeds the macro recursion limit.
+lazy_static::lazy_static! {
+    /// The pod byte totals. Admission reads `COMMITTED_BYTES`, so the metric
+    /// and the decision use one atomic.
+    pub static ref BUFFERED_BYTES: Gauge = Default::default();
+    pub static ref RESERVED_BYTES: Gauge = Default::default();
+    pub static ref COMMITTED_BYTES: Gauge = Default::default();
 }
 
 pub fn report_query_result(worker: &PeerId, status: &str) {
@@ -952,6 +959,11 @@ pub fn register_metrics(registry: &mut Registry) {
         "stream_reserved_bytes",
         "Estimated result bytes that adaptive streams reserve for their queries in flight",
         RESERVED_BYTES.clone(),
+    );
+    registry.register(
+        "stream_committed_bytes",
+        "Buffered plus reserved bytes, the total that the pod budget applies to",
+        COMMITTED_BYTES.clone(),
     );
     registry.register(
         "stream_peak_buffered_bytes",
