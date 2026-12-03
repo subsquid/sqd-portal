@@ -321,11 +321,14 @@ too, which they do not today (OQ-11) — and an effective time to wait for, whic
 
 **REQ-41 — Worker selection and penalties.** [MUST]
 Chunk queries go to the most promising worker holding the chunk: healthy and fast
-preferred; workers observed erroring are avoided for P-WORKER-ERROR-COOLDOWN; workers
-observed timing out are avoided for P-WORKER-TIMEOUT-COOLDOWN (longer, because a
-timeout stalls a stream for up to P-TRANSPORT-TIMEOUT); a worker's requested backoff is
+preferred; a worker observed erroring or timing out is penalized for
+P-WORKER-FIRST-COOLDOWN, doubled on each repeat up to P-WORKER-ERROR-COOLDOWN or
+P-WORKER-TIMEOUT-COOLDOWN (longer, because a timeout stalls a stream for up to
+P-TRANSPORT-TIMEOUT) and reset by a success; a penalized worker stays a last resort,
+picked before a backed-off one; a worker's requested backoff is
 honored (default P-WORKER-BACKOFF); at most P-MAX-QUERIES-PER-WORKER queries run
-against one worker concurrently. Failed attempts retry on a different worker, up to
+against one worker concurrently, and a chunk whose every holder runs that limit waits
+up to P-BUSY-MAX-WAIT for a free place. Failed attempts retry on a different worker, up to
 1 + the retry setting (default P-RETRIES-DEFAULT) attempts per chunk.
 *Acceptance:* a worker that just erred is not selected again within its cooldown while
 alternatives exist; a chunk whose first worker fails is served by another worker within
