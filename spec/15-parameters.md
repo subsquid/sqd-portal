@@ -14,14 +14,14 @@ assumes, not knobs it owns.
 | P-MAX-STREAMS | Global concurrent-stream cap; refusal above it is overload (REQ-20, REQ-27) | 1024 | 1024 |
 | P-QUERY-SIZE-LIMIT | Max stream query body size (REQ-7) | 256 KiB | 256 KiB |
 | P-QUERY-MAX-ITEMS | Max item selections per query (REQ-7) | 100 *(fixed)* | 100 |
-| P-BUFFER-DEFAULT | Default per-stream read-ahead slots (REQ-8) | 10 | 10 |
-| P-BUFFER-MAX | Operator cap on per-stream read-ahead (REQ-8, REQ-27) | 1000 | 1000 |
+| P-BUFFER-DEFAULT | Initial per-stream read-ahead slots; the whole window of a fixed stream (REQ-8) | 10 | 10 |
+| P-BUFFER-MAX | Operator cap on per-stream read-ahead, fixed or adaptive (REQ-8, REQ-27) | 400 | 400 |
 | P-STORED-RESULTS-PER-CHUNK | Buffered results per chunk slot (REQ-27) | 2 | 2 |
 | P-MAX-CHUNKS-PER-STREAM | Operator cap on chunks per stream (REQ-8) | unlimited | unlimited |
 | P-RESULT-MAX-SIZE | Max single worker-response size (REQ-27) | 250 MiB *(fixed)* | 250 MiB |
-| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **none — GAP-17**; opt-in streams only: `adaptive_window.pod_budget_bytes`, 2 GiB, off unless `adaptive_window.enabled` | ⚠ Draft; ratify via OQ-9 |
-| P-ADAPTIVE-WINDOW-MAX | ⚠ Window limit of an opt-in adaptive stream that sends no `buffer_size` (REQ-8, REQ-27) | 400, off by default | ⚠ Draft; ratify via OQ-9 |
-| P-STREAM-BYTES-BUDGET | ⚠ Buffered result bytes of one opt-in adaptive stream, with an estimate for its queries in flight (REQ-27) | 512 MiB, off by default | ⚠ Draft; ratify via OQ-9 |
+| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **partial — GAP-17**; only adaptive streams are refused or held: 2 GiB | ⚠ Draft; ratify via OQ-9 |
+| P-ADAPTIVE-DEFAULT | Whether a stream that sends no `adaptive` param has an adaptive window (REQ-8, REQ-27) | on | on |
+| P-STREAM-BYTES-BUDGET | ⚠ Buffered result bytes of one adaptive stream, with an estimate for its queries in flight (REQ-27) | 512 MiB | ⚠ Draft; ratify via OQ-9 |
 | P-NO-DATA-DELAY | Server-side delay before an empty beyond-frontier response (REQ-5) | 5 s *(fixed)* | 5 s |
 | P-RETRY-AFTER-MIN | Minimum retry hint on overload responses (REQ-20) | 1 s | 1 s |
 
