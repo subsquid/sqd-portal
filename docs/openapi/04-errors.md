@@ -66,6 +66,7 @@ portal never returns them.
 | `invalid_credential` | `authentication_error` | 403 | The key is unreadable, unknown, or its secret does not match. The portal does not say which — telling you that a key id exists would help someone guessing them. |
 | `revoked_credential` | `authentication_error` | 403 | The key was revoked. |
 | `expired_credential` | `authentication_error` | 403 | The key is past its expiry. |
+| `payment_required` | `permission_error` | 403 | The key is valid, but its organization's access is paused over an unpaid invoice. Pay it or update the card at https://portal.sqd.dev/app; the same key works again once the invoice is paid. |
 | `portal_not_allowed` | `permission_error` | 403 | The key is not valid on this portal. |
 | `dataset_not_allowed` | `permission_error` | 403 | The key does not cover the requested dataset — including a dataset-scoped key on a route that names no dataset. |
 
@@ -100,8 +101,8 @@ accepts it as `x-api-key: <key>`, which is what keys issued before portal-side a
 carry. When both headers are present `Authorization` is the one read, and an `Authorization`
 header the portal cannot use is refused rather than falling back to `x-api-key`.
 
-Every credential problem answers **403** — no key, wrong key, revoked, expired, or out of scope
-alike. The `code` says which; the status deliberately does not.
+Every credential problem answers **403** — no key, wrong key, revoked, expired, unpaid, or out of
+scope alike. The `code` says which; the status deliberately does not.
 
 ### Browser clients
 

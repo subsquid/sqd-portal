@@ -114,6 +114,10 @@ error_codes! {
         /// Reachable only with the right secret, so it can be specific.
         RevokedCredential => "revoked_credential",
         ExpiredCredential => "expired_credential",
+        /// The key is good; its organization's access is paused over an unpaid
+        /// invoice. A permission refusal, not a credential one: the same key works
+        /// again once the invoice is paid, so it must not read as revoked.
+        PaymentRequired => "payment_required",
         PortalNotAllowed => "portal_not_allowed",
         DatasetNotAllowed => "dataset_not_allowed",
     }
@@ -143,7 +147,9 @@ impl ErrorCode {
             | Self::RevokedCredential
             | Self::ExpiredCredential => ErrorType::Authentication,
 
-            Self::PortalNotAllowed | Self::DatasetNotAllowed => ErrorType::Permission,
+            Self::PaymentRequired | Self::PortalNotAllowed | Self::DatasetNotAllowed => {
+                ErrorType::Permission
+            }
         }
     }
 
@@ -168,13 +174,14 @@ impl ErrorCode {
             Self::WorkerFailure | Self::Internal | Self::Unclassified => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-            // One status for all six, against RFC 9110's 401/403 split: that
+            // One status for all seven, against RFC 9110's 401/403 split: that
             // split falls exactly where the secret was proven, so it would put
             // "your guess was correct" on the status line (ADR-011, INV-39).
             Self::MissingCredential
             | Self::InvalidCredential
             | Self::RevokedCredential
             | Self::ExpiredCredential
+            | Self::PaymentRequired
             | Self::PortalNotAllowed
             | Self::DatasetNotAllowed => StatusCode::FORBIDDEN,
         }
@@ -207,6 +214,10 @@ impl ErrorCode {
             Self::InvalidCredential => "Invalid API key",
             Self::RevokedCredential => "API key revoked",
             Self::ExpiredCredential => "API key expired",
+            Self::PaymentRequired => {
+                "Payment required: this key's organization has an unpaid invoice. \
+                 Pay it or update the card at https://portal.sqd.dev/app"
+            }
             Self::PortalNotAllowed => "API key is not valid for this portal",
             Self::DatasetNotAllowed => "API key is not authorized for this dataset",
         }
@@ -681,6 +692,8 @@ mod tests {
         // Retrying the same key cannot change the answer (ADR-011).
         assert!(!ErrorCode::InvalidCredential.error_type().retryable());
         assert!(!ErrorCode::DatasetNotAllowed.error_type().retryable());
+        // Paying changes it, but no interval does.
+        assert!(!ErrorCode::PaymentRequired.error_type().retryable());
     }
 
     /// Typing one `api_error` would page the team on every mistyped key.
@@ -760,6 +773,7 @@ mod tests {
             (InvalidCredential, 403),
             (RevokedCredential, 403),
             (ExpiredCredential, 403),
+            (PaymentRequired, 403),
             (PortalNotAllowed, 403),
             (DatasetNotAllowed, 403),
         ];
@@ -843,6 +857,7 @@ mod tests {
                 "expired_credential",
                 "authentication_error",
             ),
+            (PaymentRequired, "payment_required", "permission_error"),
             (PortalNotAllowed, "portal_not_allowed", "permission_error"),
             (DatasetNotAllowed, "dataset_not_allowed", "permission_error"),
         ];

@@ -433,8 +433,9 @@ dependency. OP-11 may make its one declared control-plane exchange when the gran
 holds no usable grant, and may canonicalize a dataset only after the credential has
 authenticated and only when its dataset scope requires that name (INV-14).
 *Acceptance:* against a gated route, a request with no credential, an unparseable token,
-an unknown key id, a wrong secret, a revoked key, an expired key, a key scoped to another
-portal, and a key scoped to another dataset each receive the refusal ADR-011 binds to it;
+an unknown key id, a wrong secret, a revoked key, an expired key, a paused organization's
+key, a key scoped to another portal, and a key scoped to another dataset each receive the
+refusal ADR-011 binds to it;
 no serving-dependency stub records a call for any of them; the control-plane stub records
 at most one exchange per request and none at all for a cache hit or a token outside the
 grammar; only an authenticated dataset-scoped case may canonicalize the dataset. A valid
@@ -481,10 +482,11 @@ of these, contains the secret.
 
 **REQ-53 — The ladder has a fixed precedence.** [MUST]
 Authorization evaluates in one order — credential present → credential well-formed → key
-authenticates → not revoked → not expired → portal allowed → dataset allowed — and reports
-the first rung that fails. The Portal owns the first two rungs and the last; the four in
-between are the control plane's answer to the exchange, and a denial names the earliest of
-them that failed. The split does not loosen the order: a well-formed credential is
+authenticates → not revoked → not expired → not paused for payment → portal allowed →
+dataset allowed — and reports the first rung that fails. The Portal owns the first two
+rungs and the last; the five in between are the control plane's answer to the exchange,
+and a denial names the earliest of them that failed. The split does not loosen the order:
+a well-formed credential is
 exchanged before anything else is decided about it, and dataset scope is read from the
 grant the exchange returned, so a key that is both revoked and scoped elsewhere reports
 revoked. Absent scope means unrestricted (a key with no portal list is valid on any portal;

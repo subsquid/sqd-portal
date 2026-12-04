@@ -95,16 +95,17 @@ closed mapping is:
 | `authentication_error` / `invalid_credential` | 403 | envelope; identical byte-for-byte apart from the request id whether the token was unparseable, named an unknown key, or carried a wrong secret (INV-39) |
 | `authentication_error` / `revoked_credential` | 403 | envelope |
 | `authentication_error` / `expired_credential` | 403 | envelope |
+| `permission_error` / `payment_required` | 403 | envelope; the message names where to pay |
 | `permission_error` / `portal_not_allowed` | 403 | envelope |
 | `permission_error` / `dataset_not_allowed` | 403 | envelope |
 
-The last six rows appear only on an authorizing deployment (REQ-56) and only on a gated
+The last seven rows appear only on an authorizing deployment (REQ-56) and only on a gated
 route (IB-9). None is retryable and none carries a retry hint: retrying with the same
 credential cannot succeed, and treating an auth refusal as transient reproduces the
-ADR-012 refusal storm. All six share one status, so the status line never reveals that a
+ADR-012 refusal storm. All seven share one status, so the status line never reveals that a
 presented secret was the right one (ADR-011); none carries a challenge. None is an
 `api_error`, so none pages. When no usable grant exists, an exchange that could not be made
-is not one of these six rows: budget exhaustion maps to retryable `overloaded` (529), and a failed
+is not one of these seven rows: budget exhaustion maps to retryable `overloaded` (529), and a failed
 exchange to retryable `upstream_unavailable` (502). The exception is a credential the
 control plane denied earlier: it gets that denial's row, a 403 on the rung the denial names,
 not retryable and without a retry hint (REQ-54). A suppressed renewal keeps serving on its

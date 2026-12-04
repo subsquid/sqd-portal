@@ -1,7 +1,7 @@
 # ADR-011 — Portal API errors use a stable two-axis taxonomy
 
 Status: Accepted (2026-07-16; extended 2026-08-07 with the authentication and permission
-types, which are Proposed)
+types, which are Proposed; extended 2026-12-04 with `payment_required`)
 
 ## Context
 
@@ -29,7 +29,7 @@ The closed code vocabulary is `malformed_request`, `method_not_allowed`,
 `unknown_dataset`, `not_found`, `base_block_mismatch`, `overloaded`, `no_workers`,
 `retries_exhausted`, `upstream_unavailable`, `not_ready`, `worker_failure`,
 `internal_error`, `unclassified`, `missing_credential`, `invalid_credential`,
-`revoked_credential`, `expired_credential`, `portal_not_allowed`, and
+`revoked_credential`, `expired_credential`, `payment_required`, `portal_not_allowed`, and
 `dataset_not_allowed`. A code has exactly one type; its status mapping is fixed by IB-5.
 
 The taxonomy covers failures only. A 204 is the correct answer to a range that is not
@@ -97,7 +97,7 @@ and bodies are not public Portal API.
 ### Authentication and permission errors
 
 A Portal configured for authorization refuses on grounds of who is asking, which the
-four original types have no way to say. The two added types carry those refusals, and six
+four original types have no way to say. The two added types carry those refusals, and seven
 codes name them:
 
 | Code | Type |
@@ -106,12 +106,13 @@ codes name them:
 | `invalid_credential` | `authentication_error` |
 | `revoked_credential` | `authentication_error` |
 | `expired_credential` | `authentication_error` |
+| `payment_required` | `permission_error` |
 | `portal_not_allowed` | `permission_error` |
 | `dataset_not_allowed` | `permission_error` |
 
-All six answer **403**, and none carries `WWW-Authenticate`.
+All seven answer **403**, and none carries `WWW-Authenticate`.
 
-**One status for all six, rather than RFC 9110's 401/403 split.** The split is drawn where
+**One status for all seven, rather than RFC 9110's 401/403 split.** The split is drawn where
 valid credentials were presented, which is exactly where a guesser learns something: a
 wrong secret answering 401 while a wrong dataset answers 403 puts "your guess was correct"
 on the status line, and nothing bounds how often a guess may be made. The status therefore
@@ -138,6 +139,15 @@ internal axis — protected structured logs (OB-12) — which no client can read
 keyless metrics surface keeps the same coarsening as the wire. The remaining codes are only
 reachable by someone already holding the right secret, so they can be specific without
 leaking anything (INV-39).
+
+**`payment_required` is a permission refusal, not a credential one.** The control plane
+denies it when the key's organization has its access paused over an unpaid invoice. The key
+itself is good and works again, unchanged, once the invoice is paid, so the answer must not
+read as `revoked_credential` — the code a client would otherwise take as "replace this key".
+Its message names where to pay. Like every auth refusal it is not retryable and carries no
+`Retry-After`: paying changes the answer, waiting does not. A Portal built before the code
+existed reports the denial as `invalid_credential`, so the control plane sends it
+only once the Portals it serves can name it.
 
 `api_error` keeps its meaning: an auth refusal is never an `api_error` and must never page.
 The Portal turning away an unauthenticated request is the system working.
@@ -201,7 +211,7 @@ renaming either requires an explicit migration. The status-only mapping of upstr
 errors is intentionally lossy, but the Portal now exposes one coherent contract on a
 route served by either data source.
 
-IB-5's table carries the six authentication rows and the 403 they answer; CT-5 covers them
+IB-5's table carries the seven authentication rows and the 403 they answer; CT-5 covers them
 like any other binding row. `ErrorType` gains the first values that are not about the
 Portal's own health, which is the point — the original four all answer "is this retryable
 and does it page?", and both new ones answer no to both. Those names are public API twice
