@@ -29,7 +29,7 @@ pub struct StreamRequest {
     pub lazy_lease: bool,
 }
 
-/// What an adaptive stream takes from `adaptive_window` in the config.
+/// What an adaptive stream takes from `streams.window` in the config.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveParams {
     pub initial_window: usize,

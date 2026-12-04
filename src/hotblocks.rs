@@ -93,7 +93,7 @@ pub async fn build_client(config: &Config) -> anyhow::Result<HotblocksHandle> {
         // replay would stop firing with every test still green.
         .http1_only()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(config.hotblocks_read_timeout);
+        .read_timeout(config.hotblocks.read_timeout);
 
     if let Some(client_id) = &config.client_id {
         let mut headers = reqwest::header::HeaderMap::new();
