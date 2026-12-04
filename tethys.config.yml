@@ -1,5 +1,6 @@
 hostname: http://0.0.0.0:8000
-use_gzjoin: true
+streams:
+  use_gzjoin: true
 sqd_network:
   datasets: https://cdn.subsquid.io/sqd-network/datasets-testnet.yml
   metadata: https://cdn.subsquid.io/sqd-network/testnet/metadata.yml
@@ -13,7 +14,5 @@ datasets:
     aliases: ["base"]
     real_time:
       url: http://localhost:9090
-priorities:
-  window_ok_secs: 60
-  window_slow_secs: 60
-  window_errors_secs: 120
+workers:
+  error_cooldown_max_sec: 120

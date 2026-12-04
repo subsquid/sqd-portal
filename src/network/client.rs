@@ -335,10 +335,10 @@ impl NetworkClientBuilder {
             ..Default::default()
         };
         portal_config.query_config.max_concurrent_streams = None;
-        portal_config.query_config.request_timeout = config.transport_timeout;
+        portal_config.query_config.request_timeout = config.workers.response_timeout;
         let transport_handle = transport_builder.build_portal(portal_config)?;
 
-        let (logs_tx, logs_rx) = if config.send_logs {
+        let (logs_tx, logs_rx) = if config.telemetry.send_logs {
             let (tx, rx) = sqd_network_transport::util::new_queue(LOGS_QUEUE_SIZE, "query_logs");
             (Some(tx), UseOnce::new(rx))
         } else {
@@ -350,10 +350,10 @@ impl NetworkClientBuilder {
         let mut network_state = NetworkState::new(
             datasets.clone(),
             network,
-            &config.assignments_url,
-            config.priorities.clone(),
+            &config.discovery.assignments_url,
+            config.workers.priorities(),
         );
-        if config.ignore_deprecated_workers {
+        if config.workers.ignore_deprecated {
             network_state.ignore_deprecated_workers();
         }
         network_state.set_assignment_source(assignment_source);
@@ -367,8 +367,8 @@ impl NetworkClientBuilder {
         };
 
         let this = Arc::new(NetworkClient {
-            chain_update_interval: config.chain_update_interval,
-            assignment_update_interval: config.assignments_update_interval,
+            chain_update_interval: config.discovery.chain_update_interval,
+            assignment_update_interval: config.discovery.assignments_update_interval,
             transport_handle,
             network_state,
             datasets,
@@ -378,15 +378,15 @@ impl NetworkClientBuilder {
             contracts_state: RwLock::new(Default::default(), "NetworkClient::contracts_state"),
             logs_tx,
             logs_rx,
-            verify_responses: config.verify_worker_responses,
+            verify_responses: config.workers.verify_responses,
             read_scheduler,
-            transport_timeout: config.transport_timeout,
-            default_worker_backoff: config.default_worker_backoff,
+            transport_timeout: config.workers.response_timeout,
+            default_worker_backoff: config.workers.backoff,
         });
 
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(config.datasets_update_interval).await;
+                tokio::time::sleep(config.discovery.datasets_update_interval).await;
                 if let Err(e) = Datasets::update(&datasets_copy, &config).await {
                     tracing::error!("Failed to update datasets mapping: {e:?}")
                 }
