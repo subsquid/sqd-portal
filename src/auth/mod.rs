@@ -36,8 +36,8 @@ pub mod test_support;
 
 pub use config::{AuthConfig, Enforcement, PacingMode, ResolvedAuth};
 pub(crate) use pacing::{PacedStream, USAGE_HEADERS};
-pub(crate) use usage::tap_middleware;
 pub use usage::UsageConfig;
+pub(crate) use usage::{tap_middleware, work as usage_work};
 
 use config::KeySource;
 pub use extractor::{DatasetCatalog, Gate};

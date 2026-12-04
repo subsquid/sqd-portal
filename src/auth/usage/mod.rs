@@ -36,6 +36,7 @@ mod config;
 mod event;
 mod reporter;
 mod tap;
+pub(crate) mod work;
 
 pub use config::UsageConfig;
 pub(crate) use tap::tap_middleware;

@@ -611,6 +611,13 @@ key id, the organization the grant named where it named one, the dataset and rou
 content encoding, the serving source (DEF-6) where routing selected one, the encoded
 response-body bytes counted at egress, the window they were served in, and how that window
 ended. A response has one source (INV-13), so every record of it names the same one.
+A record also carries the response's HTTP status and, on an error, its wire code; the work
+behind it — chunk queries sent to workers, retries and hedges included, chunk results
+served, and time throttled by backed-off workers; and where its time went — before the
+response head (first record only), waiting on the serving source, and waiting on the
+client. The record that ends a response the Portal refused for capacity names the
+refusal's reason, the same one the refusal metric counts it under. These are counted,
+never billed: wire bytes stay the only commercial measure.
 Records are **deltas**, never running totals: a
 response still open after P-USAGE-INTERIM is recorded then, and once more when it ends —
 including when it ends because the client went away — so the sum of a group's records is
@@ -634,6 +641,8 @@ delayed, and the bound is the interval between a response's own frames.
 *Acceptance:* against a usage-sink stub, a gated request produces one record naming the
 key id, the organization, the canonical dataset, the route label, the encoding and the
 serving source, whose byte count is the encoded body the client received; a response
+refused for capacity produces a record naming its status, its code and the reason; a
+stream's records sum to the queries and chunks its "Stream finished" summary reports; a response
 outliving P-USAGE-INTERIM produces more than one record, all but the last marked as
 continuing, each naming the response's source, whose counts sum to exactly that response's
 encoded bytes; several requests reach the sink in fewer deliveries

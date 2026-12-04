@@ -18,9 +18,19 @@
 //! bound (D5). Both are stated rather than fixed: making the count exact means
 //! measuring at the socket, which is a layer the portal does not own.
 //!
-//! **What it costs.** One `Instant::now()` and one add per data frame, plus a
-//! `try_send` per record. Frames here are chunk-sized, so the per-byte cost is
-//! nil, but the per-frame cost still needs to be measured (CT-6).
+//! **What else.** The work behind the bytes — worker queries, chunks,
+//! throttling, and a capacity refusal — which [`super::work`] collects while
+//! this tap has the handler and each poll of the body in scope, and where the
+//! response's time went: before its head, waiting on its source, and waiting on
+//! its client. A poll that found nothing ready is waiting on the source; a
+//! yielded frame not yet followed by another poll is waiting on the client,
+//! since the transport polls again as soon as it can take more.
+//!
+//! **What it costs.** Two `Instant::now()` and one add per data frame, one
+//! `Instant::now()` per poll that finds nothing ready, an `Arc` clone per poll,
+//! an allocation per request, plus a `try_send` per record. Frames here are
+//! chunk-sized, so the per-byte cost is nil, but the per-frame cost still needs
+//! to be measured (CT-6).
 
 use std::{
     pin::Pin,
@@ -41,25 +51,46 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::time::Instant;
 
 use super::{
-    event::{unix_seconds, Encoding, Status, UsageEvent, Window},
+    event::{unix_seconds, Head, Measured, Status, UsageEvent, Window, WorkDelta},
+    work::{Totals, Work},
     Attribution, UsageSink,
 };
-use crate::endpoints::stream::DataSource;
 
 /// Runs outside the router and response-rewriting middleware, so the tap sees
 /// the final body, including stamped errors and HEAD's empty response. Only
-/// responses attributed by the gate are measured.
+/// responses attributed by the gate are measured, but every request's handler
+/// runs with work counters in scope: whether the gate attributes it is known
+/// only once it has run.
 pub(crate) async fn tap_middleware(
     State(sink): State<Arc<UsageSink>>,
     req: Request,
     next: Next,
 ) -> Response {
+    let entered = Instant::now();
     let method = req.method().clone();
-    let mut response = next.run(req).await;
+    let work = Arc::new(Work::default());
+    let mut response = work.clone().scope(next.run(req)).await;
     match response.extensions_mut().remove::<Attribution>() {
-        Some(attribution) => measure(sink, attribution, &method, response),
+        Some(attribution) => measure(
+            sink,
+            Arrival {
+                attribution,
+                work,
+                entered,
+            },
+            &method,
+            response,
+        ),
         None => response,
     }
+}
+
+/// What the tap knows of a request when its response comes back: who it is
+/// served to, the work counted for it so far, and when it arrived.
+struct Arrival {
+    attribution: Attribution,
+    work: Arc<Work>,
+    entered: Instant,
 }
 
 /// How this response's body is delimited, and therefore what counts as having
@@ -127,7 +158,7 @@ enum Stopped {
 /// measurement is allowed to make.
 fn measure(
     sink: Arc<UsageSink>,
-    attribution: Attribution,
+    arrival: Arrival,
     method: &Method,
     response: Response,
 ) -> Response {
@@ -136,13 +167,7 @@ fn measure(
     // body with an exact size and no `Content-Length` gets one from hyper, and
     // is then length-delimited on the wire.
     let framing = Framing::of(method, parts.status, &parts.headers, &body.size_hint());
-    let meter = Meter::new(
-        sink,
-        attribution,
-        Encoding::of(&parts.headers),
-        DataSource::of(&parts.extensions, &parts.headers),
-        framing,
-    );
+    let meter = Meter::new(sink, arrival, Head::of(&parts), framing);
     Response::from_parts(parts, Body::new(MeasuredBody { inner: body, meter }))
 }
 
@@ -150,10 +175,21 @@ fn measure(
 struct Meter {
     sink: Arc<UsageSink>,
     attribution: Attribution,
-    encoding: Encoding,
-    /// Read once, like the encoding: a response is served by one source (INV-13),
-    /// chosen before its first byte.
-    data_source: Option<DataSource>,
+    head: Head,
+    work: Arc<Work>,
+    /// What the records cut so far carried, so the next one carries only what
+    /// came after. Kept as totals rather than reset, so that times are rounded
+    /// once, on the total: rounding each record's share would lose up to a
+    /// millisecond per record.
+    reported: Reported,
+    /// The time before the head, until the first record carries it.
+    first_byte: Option<Duration>,
+    waited_for_source: Duration,
+    waited_for_client: Duration,
+    /// Since when a poll has found nothing ready.
+    source_since: Option<Instant>,
+    /// Since when a yielded frame has waited for the next poll.
+    client_since: Option<Instant>,
     interim: Duration,
     /// One wall read per response; every record's `started_at` is this plus a
     /// monotone offset, so a clock step cannot make two records of the same
@@ -172,21 +208,30 @@ struct Meter {
     finished: bool,
 }
 
+/// Totals as of the last record cut.
+#[derive(Default)]
+struct Reported {
+    work: Totals,
+    throttled_ms: u64,
+    waited_for_source_ms: u64,
+    waited_for_client_ms: u64,
+}
+
 impl Meter {
-    fn new(
-        sink: Arc<UsageSink>,
-        attribution: Attribution,
-        encoding: Encoding,
-        data_source: Option<DataSource>,
-        framing: Framing,
-    ) -> Self {
+    fn new(sink: Arc<UsageSink>, arrival: Arrival, head: Head, framing: Framing) -> Self {
         let interim = sink.interim();
         let started = Instant::now();
         Self {
             sink,
-            attribution,
-            encoding,
-            data_source,
+            attribution: arrival.attribution,
+            head,
+            work: arrival.work,
+            reported: Reported::default(),
+            first_byte: Some(started.saturating_duration_since(arrival.entered)),
+            waited_for_source: Duration::ZERO,
+            waited_for_client: Duration::ZERO,
+            source_since: None,
+            client_since: None,
             interim,
             started_at: unix_seconds(SystemTime::now()),
             started,
@@ -224,7 +269,12 @@ impl Meter {
     /// so only the first window can expire empty. Empty frames are what would
     /// break that bound, which is why they are not frames here: they carry
     /// nothing to date, so they neither count nor cut.
+    #[cfg(test)]
     fn observed(&mut self, bytes: usize) {
+        self.observed_at(bytes, Instant::now());
+    }
+
+    fn observed_at(&mut self, bytes: usize, now: Instant) {
         // The terminal record is the last word on a response. Armor, not a live
         // case: a frame arriving after it would open a window the completion
         // already closed, and cut a delta nothing would ever terminate. An
@@ -232,12 +282,37 @@ impl Meter {
         if self.finished || bytes == 0 {
             return;
         }
-        let now = Instant::now();
         if now.duration_since(self.window) >= self.interim {
             self.cut(now, Status::Open);
         }
         self.pending = self.pending.saturating_add(bytes as u64);
         self.yielded = self.yielded.saturating_add(bytes as u64);
+    }
+
+    /// The transport asked for more: whatever frame it last took has stopped
+    /// waiting on the client.
+    fn polled(&mut self, now: Instant) {
+        if let Some(since) = self.client_since.take() {
+            self.waited_for_client += now.saturating_duration_since(since);
+        }
+    }
+
+    /// The body had nothing ready. The wait runs from the first such poll, not
+    /// the last.
+    fn nothing_ready(&mut self, now: Instant) {
+        self.source_since.get_or_insert(now);
+    }
+
+    /// The body produced something, or ended.
+    fn ready(&mut self, now: Instant) {
+        if let Some(since) = self.source_since.take() {
+            self.waited_for_source += now.saturating_duration_since(since);
+        }
+    }
+
+    /// A frame went to the transport and waits until it polls again.
+    fn yielded_at(&mut self, now: Instant) {
+        self.client_since = Some(now);
     }
 
     /// The end, however it came: exactly one terminal record per measured
@@ -256,6 +331,11 @@ impl Meter {
             return;
         }
         self.finished = true;
+        let now = Instant::now();
+        // A wait still open at the end ends here: a body dropped while its
+        // source had nothing, or while its last frame sat unread.
+        self.ready(now);
+        self.polled(now);
         let status = match (stopped, self.framing) {
             // Ending is not the same as delivering: a body that runs out before
             // the length its own message declared leaves the client an
@@ -280,7 +360,7 @@ impl Meter {
             // ended: the client did not get an ending.
             (Stopped::Dropped, _) => Status::Disconnected,
         };
-        self.cut(Instant::now(), status);
+        self.cut(now, status);
     }
 
     fn cut(&mut self, now: Instant, status: Status) {
@@ -288,18 +368,51 @@ impl Meter {
             started_at: self.started_at + offset(self.started, self.window),
             duration: now.duration_since(self.window),
         };
-        let event = UsageEvent::new(
-            &self.attribution,
-            self.encoding,
-            self.data_source,
-            self.pending,
+        let measured = Measured {
+            wire_bytes: self.pending,
             window,
             status,
-        );
+            // On the terminal record only, so a refused request counts once.
+            refusal: (status != Status::Open)
+                .then(|| self.work.refusal())
+                .flatten(),
+            work: self.work_since_last_cut(),
+        };
+        let event = UsageEvent::new(&self.attribution, self.head, measured);
         self.pending = 0;
         self.window = now;
         self.sink.record(event, now);
     }
+
+    fn work_since_last_cut(&mut self) -> WorkDelta {
+        let work = self.work.totals();
+        let throttled_ms = millis(work.throttled);
+        let waited_for_source_ms = millis(self.waited_for_source);
+        let waited_for_client_ms = millis(self.waited_for_client);
+        let last = std::mem::replace(
+            &mut self.reported,
+            Reported {
+                work,
+                throttled_ms,
+                waited_for_source_ms,
+                waited_for_client_ms,
+            },
+        );
+        WorkDelta {
+            queries_sent: work.queries_sent.saturating_sub(last.work.queries_sent),
+            chunks_downloaded: work
+                .chunks_downloaded
+                .saturating_sub(last.work.chunks_downloaded),
+            throttled_ms: throttled_ms.saturating_sub(last.throttled_ms),
+            first_byte_ms: self.first_byte.take().map_or(0, millis),
+            waited_for_source_ms: waited_for_source_ms.saturating_sub(last.waited_for_source_ms),
+            waited_for_client_ms: waited_for_client_ms.saturating_sub(last.waited_for_client_ms),
+        }
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn offset(started: Instant, at: Instant) -> f64 {
@@ -333,11 +446,22 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        let now = Instant::now();
+        this.meter.polled(now);
+        let inner = &mut this.inner;
+        let polled = this
+            .meter
+            .work
+            .sync_scope(|| Pin::new(inner).poll_frame(cx));
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
+                // Read after the poll, so the time spent producing the frame is
+                // the source's, not the client's.
+                let now = Instant::now();
+                this.meter.ready(now);
                 if let Some(data) = frame.data_ref() {
-                    this.meter.observed(data.remaining());
+                    this.meter.observed_at(data.remaining(), now);
+                    this.meter.yielded_at(now);
                 }
             }
             // The body failed mid-flight. The response is already committed, so
@@ -345,7 +469,7 @@ where
             // happened, and the record says the client did not get an ending.
             Poll::Ready(Some(Err(_))) => this.meter.finish(Stopped::Error),
             Poll::Ready(None) => this.meter.finish(Stopped::Eof),
-            Poll::Pending => {}
+            Poll::Pending => this.meter.nothing_ready(now),
         }
         polled
     }
@@ -385,8 +509,14 @@ mod tests {
     use tokio::sync::mpsc;
     use tower::{ServiceBuilder, ServiceExt};
 
+    use axum::response::IntoResponse;
+
     use super::*;
-    use crate::auth::{cache::CachedGrant, usage::Queued};
+    use crate::auth::{
+        cache::CachedGrant,
+        usage::{event::Encoding, Queued},
+    };
+    use crate::endpoints::stream::DataSource;
 
     const INTERIM: Duration = Duration::from_secs(30);
 
@@ -405,6 +535,14 @@ mod tests {
         )
     }
 
+    fn arrival() -> Arrival {
+        Arrival {
+            attribution: attribution(),
+            work: Arc::new(Work::default()),
+            entered: Instant::now(),
+        }
+    }
+
     /// A response with the given body, wrapped exactly as the layer wraps one.
     fn measured(
         body: Body,
@@ -419,7 +557,7 @@ mod tests {
                 HeaderValue::from_str(encoding).unwrap(),
             );
         }
-        (measure(sink, attribution(), &Method::GET, response), events)
+        (measure(sink, arrival(), &Method::GET, response), events)
     }
 
     async fn read(body: Body) -> usize {
@@ -565,7 +703,7 @@ mod tests {
             builder = builder.header(header::CONTENT_LENGTH, length.to_string());
         }
         let response = builder.body(body).unwrap();
-        (measure(sink, attribution(), &Method::GET, response), events)
+        (measure(sink, arrival(), &Method::GET, response), events)
     }
 
     async fn poll_one(body: &mut Body) -> usize {
@@ -829,9 +967,13 @@ mod tests {
         let (sink, events) = UsageSink::for_test(64, interim);
         let meter = Meter::new(
             sink,
-            attribution(),
-            Encoding::Identity,
-            None,
+            arrival(),
+            Head {
+                encoding: Encoding::Identity,
+                data_source: None,
+                http_status: 200,
+                error_code: None,
+            },
             Framing::Chunked,
         );
         (meter, events)
@@ -1134,7 +1276,7 @@ mod tests {
             .header(crate::endpoints::stream::DATA_SOURCE_HEADER, "real_time")
             .body(Body::from_stream(chunks))
             .unwrap();
-        let response = measure(sink, attribution(), &Method::GET, response);
+        let response = measure(sink, arrival(), &Method::GET, response);
 
         assert_eq!(read(response.into_body()).await, 15);
         let events = drain(&mut events);
@@ -1171,6 +1313,212 @@ mod tests {
         assert!(drain(&mut events).is_empty());
     }
 
+    /// A capacity refusal is an ordinary measured response — a short 529 body —
+    /// that the record now names as one: the status, the wire code, and the
+    /// reason, through the same call that counts it on the scrape.
+    #[tokio::test]
+    async fn a_refused_stream_is_recorded_with_its_reason() {
+        use crate::{metrics::RefusalReason, types::RequestError};
+
+        let (sink, mut events) = UsageSink::for_test(8, INTERIM);
+        let route = get(|| async {
+            crate::metrics::report_stream_refused(RefusalReason::Bandwidth);
+            RequestError::BusyFor(Duration::from_secs(1)).into_response()
+        });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        assert_eq!(response.status().as_u16(), 529);
+        let served = read(response.into_body()).await;
+
+        let events = drain(&mut events);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.status, Status::Completed);
+        assert_eq!(event.wire_bytes, served as u64);
+        assert_eq!(event.http_status, 529);
+        assert_eq!(event.error_code, Some("overloaded"));
+        assert_eq!(event.refusal, Some("bandwidth"));
+    }
+
+    #[tokio::test]
+    async fn a_served_response_names_no_error_and_no_refusal() {
+        use crate::types::ErrorCode;
+
+        let (sink, mut events) = UsageSink::for_test(8, INTERIM);
+        // A handler that tagged a success is not an error, as on the metrics.
+        let route = get(|| async {
+            let mut response = "served".into_response();
+            response.extensions_mut().insert(ErrorCode::Overloaded);
+            response
+        });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        assert_eq!(read(response.into_body()).await, 6);
+
+        let events = drain(&mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].http_status, 200);
+        assert_eq!(events[0].error_code, None);
+        assert_eq!(events[0].refusal, None);
+    }
+
+    /// A stream whose every poll queries a worker and hands one chunk on,
+    /// counted through the stream controller's own stats, as in production.
+    fn querying_body(chunks: usize, gap: Duration) -> Body {
+        let stats = std::sync::Mutex::new(crate::utils::logging::StreamStats::new());
+        Body::from_stream(futures::stream::unfold(
+            (0usize, stats),
+            move |(sent, stats)| async move {
+                if sent == chunks {
+                    return None;
+                }
+                tokio::time::sleep(gap).await;
+                {
+                    let mut stats = stats.lock().unwrap();
+                    stats.query_sent();
+                    stats.query_sent();
+                    stats.throttled(Duration::from_millis(100));
+                    stats.sent_response_chunk(1, 5);
+                }
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"block")),
+                    (sent + 1, stats),
+                ))
+            },
+        ))
+    }
+
+    /// The work behind a response is counted wherever it happens — before the
+    /// head, in the handler, and in each poll of the body — and split across
+    /// records like the bytes, so the records sum to the response's totals.
+    #[tokio::test(start_paused = true)]
+    async fn the_work_behind_a_response_lands_on_its_records() {
+        let (sink, mut events) = UsageSink::for_test(64, INTERIM);
+        let route = get(|| async {
+            // Admission's first chunk, fetched before the head.
+            let mut stats = crate::utils::logging::StreamStats::new();
+            stats.query_sent();
+            Response::new(querying_body(4, Duration::from_secs(20)))
+        });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        assert_eq!(read(response.into_body()).await, 20);
+
+        let events = drain(&mut events);
+        assert!(
+            events.len() >= 2,
+            "the premise: interim records: {events:?}"
+        );
+        let sum = |field: fn(&WorkDelta) -> u64| -> u64 {
+            events.iter().map(|event| field(&event.work)).sum()
+        };
+        assert_eq!(sum(|work| work.queries_sent), 1 + 4 * 2);
+        assert_eq!(sum(|work| work.chunks_downloaded), 4);
+        assert_eq!(sum(|work| work.throttled_ms), 400);
+        // Work is dated to the poll that did it, which is before the cut its
+        // frame causes: a record carries the work done in its window even where
+        // the frame it produced opens the next one.
+        let (_, interims) = events.split_last().unwrap();
+        assert!(
+            interims.iter().all(|event| event.work.queries_sent > 0),
+            "each record carries the work of its own window: {events:?}"
+        );
+    }
+
+    /// Only an attributed request's work is reported, and only its own: work
+    /// counted outside any measured request goes nowhere.
+    #[tokio::test]
+    async fn work_outside_a_measured_request_is_not_attributed() {
+        let (sink, mut events) = UsageSink::for_test(8, INTERIM);
+        crate::utils::logging::StreamStats::new().query_sent();
+        let response = serve(get(|| async { "served" }), Some(sink), "GET", "/probe").await;
+        read(response.into_body()).await;
+
+        let events = drain(&mut events);
+        assert_eq!(events[0].work, WorkDelta::default());
+    }
+
+    /// Where a response's time went: before its head, then waiting on its
+    /// source between frames, then waiting on a client that read slowly.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_reports_where_its_time_went() {
+        let (sink, mut events) = UsageSink::for_test(64, Duration::from_secs(3600));
+        let route = get(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Response::new(querying_body(2, Duration::from_secs(5)))
+        });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        let mut body = response.into_body();
+
+        assert_eq!(poll_one(&mut body).await, 5);
+        // The client takes three seconds to come back for more.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(poll_one(&mut body).await, 5);
+        assert!(
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+
+        let events = drain(&mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let work = events[0].work;
+        assert_eq!(work.first_byte_ms, 2_000);
+        assert_eq!(work.waited_for_source_ms, 10_000);
+        assert_eq!(work.waited_for_client_ms, 3_000);
+    }
+
+    /// The head's wait is the response's, so only its first record carries it.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_record_carries_the_wait_before_the_head() {
+        let (sink, mut events) = UsageSink::for_test(64, INTERIM);
+        let route = get(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Response::new(querying_body(4, Duration::from_secs(20)))
+        });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        read(response.into_body()).await;
+
+        let events = drain(&mut events);
+        assert!(
+            events.len() >= 2,
+            "the premise: interim records: {events:?}"
+        );
+        assert_eq!(events[0].work.first_byte_ms, 2_000);
+        assert!(events[1..]
+            .iter()
+            .all(|event| event.work.first_byte_ms == 0));
+    }
+
+    /// A stream refused after it started — every worker rate-limited mid-way —
+    /// is counted once, on the record that ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_mid_stream_is_on_the_terminal_record_only() {
+        use crate::metrics::RefusalReason;
+
+        fn refused_after_three_chunks() -> Body {
+            Body::from_stream(futures::stream::unfold(0usize, |sent| async move {
+                if sent == 3 {
+                    crate::metrics::report_stream_refused(RefusalReason::WorkersRateLimited);
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"block")),
+                    sent + 1,
+                ))
+            }))
+        }
+        let (sink, mut events) = UsageSink::for_test(64, INTERIM);
+        let route = get(|| async { Response::new(refused_after_three_chunks()) });
+        let response = serve(route, Some(sink), "GET", "/probe").await;
+        read(response.into_body()).await;
+
+        let events = drain(&mut events);
+        let (last, interims) = events.split_last().unwrap();
+        assert!(!interims.is_empty(), "the premise: interim records");
+        assert!(interims.iter().all(|event| event.refusal.is_none()));
+        assert_eq!(last.refusal, Some("workers_rate_limited"));
+        assert_eq!(last.http_status, 200, "the head had already gone out");
+    }
+
     /// The sink is the only thing the serving path touches, so its failure mode
     /// is the one that matters: a full queue drops the record and serves the
     /// response, rather than waiting for room.
@@ -1181,7 +1529,7 @@ mod tests {
         for _ in 0..8 {
             let response = measure(
                 sink.clone(),
-                attribution(),
+                arrival(),
                 &Method::GET,
                 Response::new(Body::from("0123456789")),
             );

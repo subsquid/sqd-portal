@@ -639,10 +639,14 @@ mod tests {
             endpoint: "/stream".to_owned(),
             encoding: Encoding::Gzip,
             data_source: Some(crate::endpoints::stream::DataSource::Network),
+            http_status: 200,
+            error_code: None,
+            refusal: None,
             wire_bytes: 1024,
             started_at: 1_800_000_000.0,
             duration_ms: 30_000,
             status: crate::auth::usage::event::Status::Completed,
+            work: Default::default(),
         }
     }
 
