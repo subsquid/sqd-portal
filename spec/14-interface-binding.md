@@ -35,8 +35,10 @@ UUID). Stream responses are chunked `application/jsonl`, compressed:
 | — | `/docs`, `/api-docs/openapi.json` | self-description (REQ-32); never gated |
 | — | deprecated: `/height` variants, `/{start_block}/worker`, `/query/{worker_id}`, `/debug/*` | NG7 — unspecified, don't pin |
 
-**IB-3 — Stream request.** Query string: `buffer_size` (int ≥ 1, default
-P-BUFFER-DEFAULT, clamped to P-BUFFER-MAX), `max_chunks` (int ≥ 1, clamped to
+**IB-3 — Stream request.** Query string: `buffer_size` (int ≥ 1, clamped to
+P-BUFFER-MAX; the window of a fixed stream, default P-BUFFER-DEFAULT, and the limit of
+an adaptive one), `adaptive` and `lazy_lease` (`true`/`false`/`1`/`0`, default from the
+operator config: P-ADAPTIVE-DEFAULT and P-LAZY-LEASE-DEFAULT), `max_chunks` (int ≥ 1, clamped to
 P-MAX-CHUNKS-PER-STREAM), `timeout_quantile`, `retries` (currently ignored on public
 routes — GAP-8/OQ-1). Body (JSONC sketch; chain dialects add entity filters):
 

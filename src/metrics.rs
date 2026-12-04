@@ -36,7 +36,7 @@ type Labels = Vec<(String, String)>;
 /// Capacity that caused an overloaded stream refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RefusalReason {
-    /// `max_parallel_streams`: this pod's slot cap.
+    /// `streams.max_parallel`: this pod's slot cap.
     TaskLimit,
     /// Download headroom, `congestion.headroom_threshold`.
     Bandwidth,
@@ -44,7 +44,7 @@ pub enum RefusalReason {
     WorkersPaused,
     /// Every attempt at a chunk was refused for capacity.
     WorkersRateLimited,
-    /// Buffered result bytes are above `adaptive_window.pod_budget_bytes`.
+    /// Buffered result bytes are above `streams.window.pod_budget_bytes`.
     Memory,
 }
 
@@ -929,7 +929,7 @@ pub fn register_metrics(registry: &mut Registry) {
     );
     registry.register(
         "streams_limit",
-        "Configured max_parallel_streams, so alerts need not hardcode it",
+        "Configured streams.max_parallel, so alerts need not hardcode it",
         STREAMS_LIMIT.clone(),
     );
     registry.register(
