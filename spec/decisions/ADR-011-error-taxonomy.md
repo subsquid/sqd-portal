@@ -146,7 +146,7 @@ itself is good and works again, unchanged, once the invoice is paid, so the answ
 read as `revoked_credential` — the code a client would otherwise take as "replace this key".
 Its message names where to pay. Like every auth refusal it is not retryable and carries no
 `Retry-After`: paying changes the answer, waiting does not. A Portal built before the code
-existed reports the denial as `invalid_credential` (REQ-54), so the control plane sends it
+existed reports the denial as `invalid_credential`, so the control plane sends it
 only once the Portals it serves can name it.
 
 `api_error` keeps its meaning: an auth refusal is never an `api_error` and must never page.
