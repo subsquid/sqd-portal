@@ -481,9 +481,9 @@ of these, contains the secret.
 
 **REQ-53 — The ladder has a fixed precedence.** [MUST]
 Authorization evaluates in one order — credential present → credential well-formed → key
-authenticates → not revoked → not expired → portal allowed → dataset allowed — and reports
-the first rung that fails. The Portal owns the first two rungs and the last; the four in
-between are the control plane's answer to the exchange, and a denial names the earliest of
+authenticates → not revoked → not expired → not paused for payment → portal allowed →
+dataset allowed — and reports the first rung that fails. The Portal owns the first two rungs
+and the last; the five in between are the control plane's answer to the exchange, and a denial names the earliest of
 them that failed. The split does not loosen the order: a well-formed credential is
 exchanged before anything else is decided about it, and dataset scope is read from the
 grant the exchange returned, so a key that is both revoked and scoped elsewhere reports

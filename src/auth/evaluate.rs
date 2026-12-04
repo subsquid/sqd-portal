@@ -46,6 +46,7 @@ const UNRECOGNIZED_DENIAL: Rejection =
     Rejection::new(ErrorCode::InvalidCredential, "denied_unrecognized");
 const REVOKED: Rejection = Rejection::new(ErrorCode::RevokedCredential, "revoked");
 const EXPIRED: Rejection = Rejection::new(ErrorCode::ExpiredCredential, "expired");
+const PAYMENT_REQUIRED: Rejection = Rejection::new(ErrorCode::PaymentRequired, "payment_required");
 const PORTAL_NOT_ALLOWED: Rejection =
     Rejection::new(ErrorCode::PortalNotAllowed, "portal_not_allowed");
 const DATASET_NOT_ALLOWED: Rejection =
@@ -186,6 +187,7 @@ fn rejection_for(reason: &str) -> Rejection {
         denial::INVALID_SECRET => INVALID_SECRET,
         denial::REVOKED => REVOKED,
         denial::EXPIRED => EXPIRED,
+        denial::PAYMENT_REQUIRED => PAYMENT_REQUIRED,
         denial::PORTAL_NOT_ALLOWED => PORTAL_NOT_ALLOWED,
         _ => UNRECOGNIZED_DENIAL,
     }
@@ -263,6 +265,7 @@ mod tests {
             ("invalid_secret", "invalid_secret", "invalid_credential"),
             ("revoked", "revoked", "revoked_credential"),
             ("expired", "expired", "expired_credential"),
+            ("payment_required", "payment_required", "payment_required"),
             (
                 "portal_not_allowed",
                 "portal_not_allowed",
@@ -295,6 +298,34 @@ mod tests {
             verdict.denial_reason.as_deref(),
             Some("quota_exhausted_for_the_billing_period"),
             "the operator needs the reason the client must not get"
+        );
+    }
+
+    /// A pod still remembering a pause answers it as a pause when the control
+    /// plane cannot be asked again: not as an outage, and not as a bad key.
+    #[tokio::test]
+    async fn a_remembered_payment_denial_answers_the_same_code_when_the_exchange_fails() {
+        let cp = MockControlPlane::spawn().await;
+        cp.deny(KEY_ID, "payment_required");
+        let cache = cache_for(&cp).await;
+        let first = verdict_for(&cache, Some(&credential()), Some("ethereum-mainnet"), NOW).await;
+        assert_eq!(code(&first), "payment_required");
+
+        cp.status(KEY_ID, 503);
+        let remembered = verdict_for(
+            &cache,
+            Some(&credential()),
+            Some("ethereum-mainnet"),
+            NOW + 3600,
+        )
+        .await;
+
+        assert_eq!(reason(&remembered), "payment_required");
+        assert_eq!(code(&remembered), "payment_required");
+        assert_eq!(
+            cp.exchanges(),
+            2,
+            "the remembered denial must not suppress the exchange"
         );
     }
 
