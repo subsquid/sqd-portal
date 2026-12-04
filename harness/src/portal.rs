@@ -143,23 +143,27 @@ pub fn write_config(
 
     let config = format!(
         r#"hostname: http://127.0.0.1:{http}
-max_parallel_streams: 64
-transport_timeout_sec: 10
-pre_drain_grace_period_sec: 1
-drain_timeout_sec: 2
-assignments_url: http://127.0.0.1:{publisher}
-assignments_update_interval_sec: 1
-datasets_update_interval_sec: 600
-chain_update_interval_sec: 60
-send_logs: false
-sentry_is_enabled: false
-verify_worker_responses: true
+streams:
+  max_parallel: 64
 # Fast penalty decay: an early dial race must not wedge the tiny toy pool for
 # minutes. Penalty behavior itself is CT-2's subject, not the smoke's.
-priorities:
+workers:
   max_queries_per_worker: 1
-  window_errors_secs: 1
-  window_timeouts_secs: 1
+  response_timeout_sec: 10
+  error_cooldown_max_sec: 1
+  timeout_cooldown_max_sec: 1
+  verify_responses: true
+lifecycle:
+  pre_drain_grace_period_sec: 1
+  drain_timeout_sec: 2
+discovery:
+  assignments_url: http://127.0.0.1:{publisher}
+  assignments_update_interval_sec: 1
+  datasets_update_interval_sec: 600
+  chain_update_interval_sec: 60
+telemetry:
+  send_logs: false
+  sentry_is_enabled: false
 sqd_network:
   datasets: http://127.0.0.1:{registry}/datasets.yml
   metadata: http://127.0.0.1:{registry}/metadata.yml

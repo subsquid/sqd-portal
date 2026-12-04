@@ -146,18 +146,18 @@ pub struct TaskManager {
 
 impl TaskManager {
     pub fn new(network_client: Arc<NetworkClient>, config: &Config) -> TaskManager {
-        metrics::STREAMS_LIMIT.set(config.max_parallel_streams as i64);
+        metrics::STREAMS_LIMIT.set(config.streams.max_parallel as i64);
         TaskManager {
             network_client,
             running_tasks: 0.into(),
-            max_tasks: config.max_parallel_streams,
-            occupancy: Occupancy::new(config.max_parallel_streams),
-            task_limit_retry_after: config.task_limit_retry_after,
+            max_tasks: config.streams.max_parallel,
+            occupancy: Occupancy::new(config.streams.max_parallel),
+            task_limit_retry_after: config.streams.task_limit_retry_after,
             next_stream_index: AtomicU32::new(0),
             bandwidth_utilization_threshold: config.congestion.headroom_threshold,
             priority_stride: config.congestion.priority_stride,
             pod_buffers: Arc::new(PodBuffers::published(
-                config.adaptive_window.pod_budget_bytes,
+                config.streams.window.pod_budget_bytes,
             )),
             dataset_streams: DatasetStreams::default(),
         }

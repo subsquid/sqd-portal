@@ -71,11 +71,11 @@ static GLOBAL: Jemalloc = Jemalloc;
 fn setup_sentry(config: &Config, args: &Cli) -> sentry::ClientInitGuard {
     let environment = args.transport.rpc.network.to_string();
     sentry::init((
-        config.sentry_dsn.as_str(),
+        config.telemetry.sentry_dsn.as_str(),
         sentry::ClientOptions {
             release: sentry::release_name!(),
             environment: Some(environment.into()),
-            traces_sample_rate: config.sentry_sampling_rate,
+            traces_sample_rate: config.telemetry.sentry_sampling_rate,
             attach_stacktrace: true,
             send_default_pii: true,
             ..Default::default()
@@ -127,6 +127,9 @@ fn setup_tracing(json: bool, log_span_durations: bool) {
 fn report_ignored_config_fields(config: &Config) {
     for path in &config.ignored_fields {
         tracing::warn!("ignoring unknown config field: {path}");
+    }
+    for key in &config.deprecated_fields {
+        tracing::warn!("deprecated config field: {key}");
     }
 }
 
@@ -180,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
     // Initialize Sentry before tracing to integrate them
     let _sentry_guard = args
         .config
+        .telemetry
         .sentry_is_enabled
         .then(|| setup_sentry(&args.config, &args));
 
@@ -262,7 +266,7 @@ async fn main() -> anyhow::Result<()> {
         sigterm,
         shutting_down.clone(),
         cancellation_token.clone(),
-        config.pre_drain_grace_period,
+        config.lifecycle.pre_drain_grace_period,
     ));
 
     tokio::spawn(
