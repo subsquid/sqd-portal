@@ -108,7 +108,8 @@ never trusted beyond them. Tuning parameters the server does not honor must be e
 rejected or documented as server-controlled — silently accepting and ignoring them is a
 defect.
 *Acceptance:* a request with buffer size above P-BUFFER-MAX behaves identically to one
-at P-BUFFER-MAX; absent parameters default to P-BUFFER-DEFAULT. (Two advertised
+at P-BUFFER-MAX; absent parameters default to P-BUFFER-DEFAULT (the start of an
+adaptive window). (Two advertised
 parameters are currently accepted and ignored: GAP-8, OQ-1.)
 
 **REQ-9 — Request correlation.** [MUST]
