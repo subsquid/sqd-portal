@@ -135,6 +135,7 @@ Both credential types answer 403, so the status never distinguishes them (ADR-01
 | BAD-CREDENTIAL | `authentication_error` / `invalid_credential` | The token is unparseable, names no known key, or its secret does not match — one code for all three, by design (INV-39) |
 | REVOKED | `authentication_error` / `revoked_credential` | The key authenticated but the control plane has withdrawn it |
 | EXPIRED | `authentication_error` / `expired_credential` | The key authenticated but its expiry has passed |
+| UNPAID | `permission_error` / `payment_required` | The key authenticated but its organization's access is paused over an unpaid invoice |
 | WRONG-PORTAL | `permission_error` / `portal_not_allowed` | The key is scoped to portals not including this one |
 | WRONG-DATASET | `permission_error` / `dataset_not_allowed` | The key is scoped to datasets not including the requested one, or the route names no dataset and the key is dataset-scoped |
 
@@ -143,7 +144,7 @@ that is not produced yet (INV-27), not a failure, so it carries no `type` and no
 It is bound by IB-4 and observed as `status="204"`, which is exactly what a code on it
 would have restated.
 
-The last six rows exist only on an authorizing deployment (REQ-56) and are never
+The last seven rows exist only on an authorizing deployment (REQ-56) and are never
 `api_error`: refusing an unauthenticated request is the system working, and must not
 page (ADR-011). None of them is retryable and none carries a retry hint.
 

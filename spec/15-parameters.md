@@ -14,12 +14,15 @@ assumes, not knobs it owns.
 | P-MAX-STREAMS | Global concurrent-stream cap; refusal above it is overload (REQ-20, REQ-27) | 1024 | 1024 |
 | P-QUERY-SIZE-LIMIT | Max stream query body size (REQ-7) | 256 KiB | 256 KiB |
 | P-QUERY-MAX-ITEMS | Max item selections per query (REQ-7) | 100 *(fixed)* | 100 |
-| P-BUFFER-DEFAULT | Default per-stream read-ahead slots (REQ-8) | 10 | 10 |
-| P-BUFFER-MAX | Operator cap on per-stream read-ahead (REQ-8, REQ-27) | 1000 | 1000 |
+| P-BUFFER-DEFAULT | Initial per-stream read-ahead slots; the whole window of a fixed stream (REQ-8) | 10 | 10 |
+| P-BUFFER-MAX | Operator cap on per-stream read-ahead, fixed or adaptive (REQ-8, REQ-27) | 400 | 400 |
 | P-STORED-RESULTS-PER-CHUNK | Buffered results per chunk slot (REQ-27) | 2 | 2 |
 | P-MAX-CHUNKS-PER-STREAM | Operator cap on chunks per stream (REQ-8) | unlimited | unlimited |
 | P-RESULT-MAX-SIZE | Max single worker-response size (REQ-27) | 250 MiB *(fixed)* | 250 MiB |
-| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **none — GAP-17** | ⚠ Draft; ratify via OQ-9 |
+| P-BUFFERED-BYTES-BUDGET | ⚠ Global byte budget charged by every admitted stream buffer and wait (REQ-27, PF-1) | **partial — GAP-17**; 2 GiB. Above it every new stream is refused (529 `memory`), and only adaptive streams stop their read-ahead | ⚠ Draft; ratify via OQ-9 |
+| P-ADAPTIVE-DEFAULT | Whether a stream that sends no `adaptive` param has an adaptive window (REQ-8, REQ-27) | on | on |
+| P-LAZY-LEASE-DEFAULT | Whether a stream that sends no `lazy_lease` param leases its retry worker only when the retry starts (REQ-41) | on | on |
+| P-STREAM-BYTES-BUDGET | ⚠ Buffered result bytes of one adaptive stream, with an estimate for its queries in flight (REQ-27) | 512 MiB | ⚠ Draft; ratify via OQ-9 |
 | P-NO-DATA-DELAY | Server-side delay before an empty beyond-frontier response (REQ-5) | 5 s *(fixed)* | 5 s |
 | P-RETRY-AFTER-MIN | Minimum retry hint on overload responses (REQ-20) | 1 s | 1 s |
 
@@ -27,7 +30,7 @@ assumes, not knobs it owns.
 
 | Parameter | Role (where used) | Observed | Target |
 |---|---|---|---|
-| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds first-byte wait — an aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
+| P-TRANSPORT-TIMEOUT | Worker query request deadline (REQ-41); binds the first-byte wait and, without congestion control, each body read — a worker that still sends is never cut. An aggregate per-attempt bound is intent, not implemented (GAP-26) | 60 s | 60 s |
 | P-WORKER-CONNECT-TIMEOUT | Worker stream connect deadline — transport crate default, not operator-bound today (GAP-26) | 10 s | 10 s |
 | P-HOTBLOCKS-CONNECT-TIMEOUT | Real-time source connect deadline (REQ-22) | 1 s | 1 s |
 | P-HOTBLOCKS-READ-TIMEOUT | Real-time source per-read deadline; must stay < P-CLIENT-TIMEOUT (REQ-22, ADR-010). A replayed request spends it twice (ADR-015) | 20 s | 20 s |
@@ -45,11 +48,13 @@ assumes, not knobs it owns.
 |---|---|---|---|
 | P-MAX-QUERIES-PER-WORKER | Concurrent queries per worker (REQ-41) | 1 | 1 |
 | P-WORKER-BACKOFF | Default backoff when a worker asks to slow down (REQ-41) | 1000 ms | 1000 ms |
-| P-WORKER-ERROR-COOLDOWN | Avoidance window after a worker error (REQ-41, ADR-004) | 30 s | 30 s |
-| P-WORKER-TIMEOUT-COOLDOWN | Avoidance window after a worker timeout (REQ-41, ADR-004) | 300 s | 300 s |
+| P-WORKER-FIRST-COOLDOWN | First penalty after a worker error or timeout; doubles on each repeat up to the class cap, a success resets it (REQ-41, ADR-004) | 10 s *(fixed)* | 10 s |
+| P-WORKER-ERROR-COOLDOWN | Cap of the penalty after repeated worker errors (REQ-41, ADR-004) | 30 s | 30 s |
+| P-WORKER-TIMEOUT-COOLDOWN | Cap of the penalty after repeated worker timeouts (REQ-41, ADR-004) | 300 s | 300 s |
 | P-RETRIES-DEFAULT | Default extra attempts per chunk (REQ-41) | 1 | 1 |
 | P-TIMEOUT-QUANTILE | Quantile of recent durations that triggers a speculative retry | 0.5 | 0.5 |
 | P-MAX-IDLE-TIME | Max wait on a fully backed-off worker set before refusing as overload | 1 s *(fixed)* | 1 s |
+| P-BUSY-MAX-WAIT | Max wait of a slot whose every holder runs P-MAX-QUERIES-PER-WORKER before the stream ends as DATA-UNAVAILABLE | 5 s *(fixed)* | 5 s |
 
 ## Bandwidth regulation
 

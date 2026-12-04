@@ -48,8 +48,9 @@ use crate::{
     hotblocks::{traceless_key, HeadMode, HotblocksHandle},
     network::{NetworkClient, NoWorker, NotReady},
     types::{
-        coded_response, error_body_response, error_response, ChunkId, DatasetId, ErrorBody,
-        ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest, RETRY_AFTER_FLOOR,
+        coded_response, error_body_response, error_response, AdaptiveParams, ChunkId, DatasetId,
+        ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
+        RETRY_AFTER_FLOOR,
     },
     utils::logging,
 };
@@ -115,7 +116,7 @@ pub async fn run_server(
         .into_router()
         .layer(Extension(Arc::new(openapi_spec)));
 
-    let drain_timeout = config.drain_timeout;
+    let drain_timeout = config.lifecycle.drain_timeout;
 
     let app = app
         .route_layer(axum::middleware::from_fn(logging::middleware))
@@ -1001,7 +1002,7 @@ async fn get_worker(
 ) -> Response {
     let worker_id = match client.find_worker(&dataset_id, start_block) {
         Ok(worker_id) => worker_id.worker(),
-        Err(NoWorker::AllUnavailable) => {
+        Err(NoWorker::AllUnavailable | NoWorker::Busy) => {
             return coded_response(
                 ErrorCode::NoWorkers,
                 format!("No available worker for dataset {dataset} block {start_block}"),
@@ -1178,7 +1179,7 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
-        let buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
+        let requested_buffer_size = match params.get("buffer_size").map(|v| v.parse()) {
             Some(Ok(0)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1186,7 +1187,7 @@ where
                 }
                 .into_response())
             }
-            Some(Ok(value)) => value,
+            Some(Ok(value)) => Some(value),
             Some(Err(e)) => {
                 return Err(RequestError::InvalidParam {
                     param: "buffer_size",
@@ -1194,8 +1195,12 @@ where
                 }
                 .into_response())
             }
-            None => config.default_buffer_size,
+            None => None,
         };
+
+        let (buffer_size, adaptive, lazy_lease) =
+            parse_window(&config, &params, requested_buffer_size)
+                .map_err(IntoResponse::into_response)?;
         let timeout_quantile = match params.get("timeout_quantile") {
             Some(value) => match value.parse() {
                 Ok(quantile) => quantile,
@@ -1207,7 +1212,7 @@ where
                     .into_response())
                 }
             },
-            None => config.default_timeout_quantile,
+            None => config.streams.retries.timeout_quantile,
         };
         let retries = match params.get("retries") {
             Some(value) => match value.parse() {
@@ -1220,7 +1225,7 @@ where
                     .into_response())
                 }
             },
-            None => config.default_retries,
+            None => config.streams.retries.count,
         };
         let max_chunks = match params.get("max_chunks") {
             Some(value) => match value.parse() {
@@ -1260,14 +1265,61 @@ where
             query,
             request_id: req_id,
             buffer_size,
-            max_stored_results_per_chunk: config.max_stored_results_per_chunk.max(1),
+            max_stored_results_per_chunk: config.streams.max_stored_results_per_chunk.max(1),
             max_chunks,
             timeout_quantile,
             retries,
             compression,
-            skip_parent_hash_validation: config.skip_parent_hash_validation,
+            skip_parent_hash_validation: config.streams.skip_parent_hash_validation,
             age_limit: paced.map(|paced| paced.age_limit),
+            adaptive,
+            lazy_lease,
         })
+    }
+}
+
+/// The window limit, the adaptive params and the `lazy_lease` flag of a stream.
+/// The `adaptive` and `lazy_lease` params override the config defaults.
+fn parse_window(
+    config: &Config,
+    params: &HashMap<String, String>,
+    requested_buffer_size: Option<usize>,
+) -> Result<(usize, Option<AdaptiveParams>, bool), RequestError> {
+    let window = &config.streams.window;
+    let adaptive = parse_flag(params, "adaptive")?.unwrap_or(window.adaptive);
+    let lazy_lease = parse_flag(params, "lazy_lease")?.unwrap_or(config.streams.retries.lazy_lease);
+
+    if !adaptive {
+        let buffer_size = requested_buffer_size.unwrap_or(window.initial_slots);
+        return Ok((buffer_size, None, lazy_lease));
+    }
+
+    // The client `buffer_size` stays a hard limit of an adaptive stream.
+    let limit = requested_buffer_size
+        .unwrap_or(window.max_slots)
+        .min(window.max_slots);
+    let params = AdaptiveParams {
+        initial_window: window.initial_slots,
+        stream_budget_bytes: window.stream_budget_bytes,
+        decrease_factor: window.decrease_factor,
+        dataset_max_slots: window.dataset_max_slots,
+    };
+    Ok((limit, Some(params), lazy_lease))
+}
+
+/// `None` when the request does not send the param.
+fn parse_flag(
+    params: &HashMap<String, String>,
+    param: &'static str,
+) -> Result<Option<bool>, RequestError> {
+    match params.get(param).map(String::as_str) {
+        None => Ok(None),
+        Some("true") | Some("1") => Ok(Some(true)),
+        Some("false") | Some("0") => Ok(Some(false)),
+        Some(other) => Err(RequestError::InvalidParam {
+            param,
+            message: format!("{param} must be true or false, got {other:?}"),
+        }),
     }
 }
 
@@ -1307,7 +1359,7 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
-        if body.len() as u64 > config.query_size_limit {
+        if body.len() as u64 > config.streams.query_size_limit {
             return Err(RequestError::BadRequest("Query is too large".to_string()).into_response());
         }
 
@@ -1568,6 +1620,99 @@ mod tests {
     use super::*;
     use crate::types::server_overloaded;
     use std::time::Duration;
+
+    fn config_with_adaptive(adaptive: bool) -> Config {
+        let mut config: Config = serde_yaml::from_str(
+            "hostname: portal.example\nsqd_network:\n  datasets: https://example.invalid/d.yaml\n",
+        )
+        .unwrap();
+        config.streams.window.adaptive = adaptive;
+        config.streams.retries.lazy_lease = false;
+        config.streams.window.initial_slots = 10;
+        config.streams.window.max_slots = 400;
+        config
+    }
+
+    fn window(
+        config: &Config,
+        pairs: &[(&str, &str)],
+        buffer_size: Option<usize>,
+    ) -> (usize, bool, bool) {
+        let params = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let (limit, adaptive, lazy_lease) = parse_window(config, &params, buffer_size).unwrap();
+        (limit, adaptive.is_some(), lazy_lease)
+    }
+
+    #[test]
+    fn an_adaptive_stream_grows_up_to_the_operator_window_limit() {
+        let config = config_with_adaptive(true);
+
+        assert_eq!(window(&config, &[], None), (400, true, false));
+        assert_eq!(
+            window(&config, &[], Some(50)),
+            (50, true, false),
+            "the client buffer_size stays a hard limit"
+        );
+        assert_eq!(window(&config, &[], Some(5000)), (400, true, false));
+    }
+
+    #[test]
+    fn the_request_params_override_the_config_defaults() {
+        let adaptive_by_default = config_with_adaptive(true);
+        let fixed_by_default = config_with_adaptive(false);
+
+        assert_eq!(
+            window(&adaptive_by_default, &[("adaptive", "false")], None),
+            (10, false, false),
+            "a fixed stream starts at initial_slots"
+        );
+        assert_eq!(
+            window(&adaptive_by_default, &[("adaptive", "0")], Some(30)),
+            (30, false, false)
+        );
+        assert_eq!(
+            window(&fixed_by_default, &[("adaptive", "true")], None),
+            (400, true, false)
+        );
+        assert_eq!(window(&fixed_by_default, &[], None), (10, false, false));
+        assert_eq!(
+            window(&fixed_by_default, &[("lazy_lease", "1")], None),
+            (10, false, true)
+        );
+    }
+
+    #[test]
+    fn lazy_lease_is_on_unless_the_request_turns_it_off() {
+        let mut config = config_with_adaptive(true);
+        config.streams.retries.lazy_lease = true;
+
+        assert!(window(&config, &[], None).2);
+        assert!(!window(&config, &[("lazy_lease", "false")], None).2);
+    }
+
+    #[test]
+    fn a_malformed_flag_fails_the_request() {
+        let config = config_with_adaptive(true);
+        let params = HashMap::from([("adaptive".to_owned(), "yes".to_owned())]);
+        assert!(parse_window(&config, &params, None).is_err());
+    }
+
+    #[test]
+    fn a_flag_param_takes_true_false_one_and_zero_only() {
+        let params = |value: &str| HashMap::from([("adaptive".to_owned(), value.to_owned())]);
+        assert_eq!(parse_flag(&params("true"), "adaptive").unwrap(), Some(true));
+        assert_eq!(parse_flag(&params("1"), "adaptive").unwrap(), Some(true));
+        assert_eq!(
+            parse_flag(&params("false"), "adaptive").unwrap(),
+            Some(false)
+        );
+        assert_eq!(parse_flag(&params("0"), "adaptive").unwrap(), Some(false));
+        assert_eq!(parse_flag(&HashMap::new(), "adaptive").unwrap(), None);
+        assert!(parse_flag(&params("yes"), "adaptive").is_err());
+    }
 
     /// A server-side test can only see that a header is *on* the response — whether a
     /// browser hands it to JavaScript is decided by `access-control-expose-headers`, and

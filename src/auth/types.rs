@@ -184,6 +184,7 @@ pub mod denial {
     pub const INVALID_SECRET: &str = "invalid_secret";
     pub const REVOKED: &str = "revoked";
     pub const EXPIRED: &str = "expired";
+    pub const PAYMENT_REQUIRED: &str = "payment_required";
     pub const PORTAL_NOT_ALLOWED: &str = "portal_not_allowed";
 }
 

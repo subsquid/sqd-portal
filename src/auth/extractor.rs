@@ -991,6 +991,42 @@ mod tests {
         assert_eq!(error_code(&body), "invalid_credential");
     }
 
+    /// A paused organization's key is told to pay, never that it is revoked or
+    /// wrong: the same key works again once the invoice is paid.
+    #[tokio::test]
+    async fn a_paused_organizations_key_is_told_to_pay() {
+        let cp = MockControlPlane::spawn().await;
+        cp.deny(KEY_ID, "payment_required");
+        let app = app(
+            gate_for(&cp, Enforcement::Enforce).await.0,
+            "/datasets/:dataset/stream",
+        );
+
+        let response = app
+            .oneshot(
+                request("/datasets/base/stream")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !response.headers().contains_key(header::RETRY_AFTER),
+            "no interval makes the key work again; paying does"
+        );
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["type"], "permission_error");
+        assert_eq!(body["error"]["code"], "payment_required");
+        assert_eq!(
+            body["error"]["message"],
+            "Payment required: this key's organization has an unpaid invoice. \
+             Pay it or update the card at https://portal.sqd.dev/app"
+        );
+    }
+
     /// Every credential refusal shares one status, so the status line cannot say
     /// whether the secret was right (INV-39).
     #[tokio::test]
@@ -1304,6 +1340,31 @@ mod tests {
                 "{decision:?} is publicly distinguishable: {projection:?}"
             );
         }
+    }
+
+    /// A pause is counted under its own code, apart from the credential
+    /// refusals it must not be mistaken for.
+    #[tokio::test]
+    async fn a_payment_refusal_is_counted_under_its_own_code() {
+        let cp = MockControlPlane::spawn().await;
+        cp.deny(KEY_ID, "payment_required");
+        let (gate, _) = gate_for(&cp, Enforcement::Enforce).await;
+        let uri: axum::http::Uri = "/datasets/base/stream".parse().unwrap();
+
+        let decision = gate
+            .decide(&header_map(&format!("Bearer {TOKEN}")), &uri, true)
+            .await
+            .decision;
+        let projection = public_projection(&gate, decision);
+
+        assert!(
+            projection.contains(&("error_code".to_owned(), "payment_required".to_owned())),
+            "{projection:?}"
+        );
+        assert!(
+            projection.contains(&("error_type".to_owned(), "permission_error".to_owned())),
+            "{projection:?}"
+        );
     }
 
     /// GAP-32, the accepted residual: under exchange pressure the wire reveals

@@ -127,7 +127,7 @@ pub(crate) async fn run_archival_stream(
 
     match task_manager.spawn_stream(request).await {
         Ok(stream) => {
-            let body = response_body(stream, compression, config.use_gzjoin);
+            let body = response_body(stream, compression, config.streams.use_gzjoin);
             res.header(header::CONTENT_TYPE, "application/jsonl")
                 .header(header::CONTENT_ENCODING, compression.content_encoding())
                 .body(body)
@@ -367,7 +367,7 @@ async fn stream_from_network(
     if let Some(head) = head_task.await.unwrap() {
         res = res.header(HEAD_NUMBER_HEADER, head);
     }
-    let body = response_body(stream, compression, config.use_gzjoin);
+    let body = response_body(stream, compression, config.streams.use_gzjoin);
     res.header(header::CONTENT_TYPE, "application/jsonl")
         .header(header::CONTENT_ENCODING, compression.content_encoding())
         .body(body)
@@ -442,19 +442,19 @@ fn response_body(
 }
 
 pub(crate) fn restrict_request(config: &Config, request: StreamRequest) -> StreamRequest {
-    let max_chunks = match (request.max_chunks, config.max_chunks_per_stream) {
+    let max_chunks = match (request.max_chunks, config.streams.max_chunks) {
         (Some(requested), Some(limit)) => Some(requested.min(limit)),
         (Some(requested), None) => Some(requested),
         (None, Some(limit)) => Some(limit),
         (None, None) => None,
     };
     StreamRequest {
-        buffer_size: request.buffer_size.min(config.max_buffer_size),
+        buffer_size: request.buffer_size.min(config.streams.window.max_slots),
         // This is an operator-controlled memory cap, not a client-tunable request option.
-        max_stored_results_per_chunk: config.max_stored_results_per_chunk.max(1),
+        max_stored_results_per_chunk: config.streams.max_stored_results_per_chunk.max(1),
         max_chunks,
-        timeout_quantile: config.default_timeout_quantile,
-        retries: config.default_retries,
+        timeout_quantile: config.streams.retries.timeout_quantile,
+        retries: config.streams.retries.count,
         ..request
     }
 }

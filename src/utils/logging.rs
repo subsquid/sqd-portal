@@ -47,6 +47,11 @@ pub struct StreamStats {
     pub start_time: Instant,
     pub last_log: Instant,
     pub throttled_for: Duration,
+    pub waited_for_workers: Duration,
+    pub waited_for_client: Duration,
+    pub peak_buffered_bytes: u64,
+    /// `None` for a fixed window.
+    pub peak_window: Option<usize>,
 }
 
 impl Default for StreamStats {
@@ -67,6 +72,10 @@ impl StreamStats {
             start_time: now,
             last_log: now,
             throttled_for: Duration::from_secs(0),
+            waited_for_workers: Duration::ZERO,
+            waited_for_client: Duration::ZERO,
+            peak_buffered_bytes: 0,
+            peak_window: None,
         }
     }
 
@@ -122,10 +131,16 @@ impl StreamStats {
             bytes_streamed = self.response_bytes,
             total_time = ?self.start_time.elapsed(),
             throttled_for = ?self.throttled_for,
+            waited_for_workers = ?self.waited_for_workers,
+            waited_for_client = ?self.waited_for_client,
+            peak_buffered_bytes = self.peak_buffered_bytes,
+            peak_window = self.peak_window,
+            lazy_lease = request.lazy_lease,
             error = error.unwrap_or_else(|| "-".to_string()),
             "Stream finished"
         );
         metrics::report_stream_completed(self, &request.dataset_id, Some(&request.dataset_name));
+        metrics::report_stream_window(self.peak_buffered_bytes, self.peak_window);
     }
 }
 

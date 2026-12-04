@@ -361,6 +361,7 @@ async fn enforcing(fx: &mut Fixture) -> anyhow::Result<()> {
         ),
         ("revoked", "revoked_credential", "authentication_error"),
         ("expired", "expired_credential", "authentication_error"),
+        ("payment_required", "payment_required", "permission_error"),
         (
             "portal_not_allowed",
             "portal_not_allowed",
@@ -390,7 +391,7 @@ async fn enforcing(fx: &mut Fixture) -> anyhow::Result<()> {
 
     // INV-39 — the unknown key and the wrong secret answer identically. If they
     // did not, the endpoint would tell a guesser which of the two they got
-    // right, which is the whole reason the six rungs share a status.
+    // right, which is the whole reason the seven rungs share a status.
     let unknown = &bodies[0].1;
     let wrong_secret = &bodies[1].1;
     ensure!(

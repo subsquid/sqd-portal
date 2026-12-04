@@ -19,7 +19,10 @@ use crate::{
     types::{RequestError, ResponseChunk, StreamRequest},
 };
 
-use super::stream::StreamController;
+use super::{
+    budget::{DatasetStreams, PodBuffers},
+    stream::StreamController,
+};
 
 /// Flush interval for unchanged occupancy.
 const OCCUPANCY_TICK: Duration = Duration::from_millis(100);
@@ -137,20 +140,26 @@ pub struct TaskManager {
     next_stream_index: AtomicU32,
     bandwidth_utilization_threshold: f64,
     priority_stride: u32,
+    pod_buffers: Arc<PodBuffers>,
+    dataset_streams: DatasetStreams,
 }
 
 impl TaskManager {
     pub fn new(network_client: Arc<NetworkClient>, config: &Config) -> TaskManager {
-        metrics::STREAMS_LIMIT.set(config.max_parallel_streams as i64);
+        metrics::STREAMS_LIMIT.set(config.streams.max_parallel as i64);
         TaskManager {
             network_client,
             running_tasks: 0.into(),
-            max_tasks: config.max_parallel_streams,
-            occupancy: Occupancy::new(config.max_parallel_streams),
-            task_limit_retry_after: config.task_limit_retry_after,
+            max_tasks: config.streams.max_parallel,
+            occupancy: Occupancy::new(config.streams.max_parallel),
+            task_limit_retry_after: config.streams.task_limit_retry_after,
             next_stream_index: AtomicU32::new(0),
             bandwidth_utilization_threshold: config.congestion.headroom_threshold,
             priority_stride: config.congestion.priority_stride,
+            pod_buffers: Arc::new(PodBuffers::published(
+                config.streams.window.pod_budget_bytes,
+            )),
+            dataset_streams: DatasetStreams::default(),
         }
     }
 
@@ -173,6 +182,14 @@ impl TaskManager {
             }
         }
 
+        // Every new stream is refused, fixed ones too: a fixed stream is never held
+        // by the budget, so it must not get past it at admission.
+        if self.pod_buffers.over_budget() {
+            self.running_tasks.fetch_sub(1, Ordering::Relaxed);
+            metrics::report_stream_refused(RefusalReason::Memory);
+            return Err(RequestError::BusyFor(Duration::from_secs(1)));
+        }
+
         self.occupancy.record(OccupancyEvent::Started);
         metrics::ACTIVE_STREAMS.inc();
 
@@ -190,11 +207,18 @@ impl TaskManager {
         }
 
         let stream_index = self.next_stream_index.fetch_add(1, Ordering::Relaxed);
-        let mut streamer = StreamController::new(
+        // With no slot limit to share, the count is never read.
+        let shares_slots = request
+            .adaptive
+            .is_some_and(|params| params.dataset_max_slots > 0);
+        let dataset_share = shares_slots.then(|| self.dataset_streams.join(&request.dataset_id));
+        let mut streamer = StreamController::new_metered(
             request,
             self.network_client.clone(),
             stream_index,
             self.priority_stride,
+            self.pod_buffers.clone(),
+            dataset_share,
         )?;
         let first_chunk = streamer
             .next()

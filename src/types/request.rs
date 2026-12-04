@@ -21,6 +21,21 @@ pub struct StreamRequest {
     pub skip_parent_hash_validation: bool,
     /// Set on a paced network stream (REQ-75).
     pub age_limit: Option<AgeLimit>,
+    /// Set by the `adaptive` request param. `buffer_size` is then the upper
+    /// limit of the window, not its size.
+    pub adaptive: Option<AdaptiveParams>,
+    /// Set by the `lazy_lease` request param: the retry worker is leased
+    /// when the retry starts, not when the chunk starts.
+    pub lazy_lease: bool,
+}
+
+/// What an adaptive stream takes from `streams.window` in the config.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveParams {
+    pub initial_window: usize,
+    pub stream_budget_bytes: u64,
+    pub decrease_factor: f64,
+    pub dataset_max_slots: usize,
 }
 
 /// Past `deadline` a stream starts no chunk after its first, sends the ones

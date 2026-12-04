@@ -47,13 +47,14 @@ const TAXONOMY: &[(&str, &str, &[u16])] = &[
     ("worker_failure", "api_error", &[500]),
     ("internal_error", "api_error", &[500]),
     ("unclassified", "api_error", &[]),
-    // The six auth rungs (IB-9). All 403, so the status line never tells a
+    // The seven auth rungs (IB-9). All 403, so the status line never tells a
     // guesser which guess to keep; the code separates them for whoever already
     // holds the key.
     ("missing_credential", "authentication_error", &[403]),
     ("invalid_credential", "authentication_error", &[403]),
     ("revoked_credential", "authentication_error", &[403]),
     ("expired_credential", "authentication_error", &[403]),
+    ("payment_required", "permission_error", &[403]),
     ("portal_not_allowed", "permission_error", &[403]),
     ("dataset_not_allowed", "permission_error", &[403]),
 ];
@@ -66,6 +67,7 @@ const UNRETRYABLE: &[&str] = &[
     "invalid_credential",
     "revoked_credential",
     "expired_credential",
+    "payment_required",
     "portal_not_allowed",
     "dataset_not_allowed",
 ];

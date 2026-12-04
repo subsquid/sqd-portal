@@ -364,8 +364,8 @@ coalesced-waiter paths and assert no raw input outlives them.
 On every completed credential verdict, an unparseable token, an authoritatively unknown
 key id, and a known key id presented with a wrong secret are indistinguishable to the
 client: same status, same code, same body (ADR-011). The reasons that *are* distinguishable
-— revoked, expired, wrong portal, wrong dataset — are reachable only by a client already
-holding the correct secret. The distinction survives on the internal axis only, in
+— revoked, expired, unpaid, wrong portal, wrong dataset — are reachable only by a client
+already holding the correct secret. The distinction survives on the internal axis only, in
 protected structured logs — never as a label or request-synchronous counter on the keyless
 metrics surface (OB-12/13).
 *Why:* telling a caller that a key id exists turns the endpoint into a key-id oracle, and
