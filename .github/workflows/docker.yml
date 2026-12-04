@@ -11,7 +11,7 @@ jobs:
     uses: subsquid/github-workflows/.github/workflows/docker-on-tag.yml@main
     with:
       image_name: subsquid/sqd-portal
-      push_latest: true
+      push_latest: false
     secrets:
       DOCKER_LOGIN: ${{ secrets.DOCKER_LOGIN }}
       DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
