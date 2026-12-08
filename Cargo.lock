@@ -7857,7 +7857,7 @@ dependencies = [
 [[package]]
 name = "sqd-bloom-filter"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/data.git?rev=48373fe#48373fe7c00581dbbd77abc816caaf7de243b768"
+source = "git+https://github.com/subsquid/data.git?rev=512290a9a575b5d580137b8cdc3b26ca7103bfca#512290a9a575b5d580137b8cdc3b26ca7103bfca"
 dependencies = [
  "xxhash-rust",
 ]
@@ -7945,7 +7945,7 @@ dependencies = [
 [[package]]
 name = "sqd-polars"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/data.git?rev=48373fe#48373fe7c00581dbbd77abc816caaf7de243b768"
+source = "git+https://github.com/subsquid/data.git?rev=512290a9a575b5d580137b8cdc3b26ca7103bfca#512290a9a575b5d580137b8cdc3b26ca7103bfca"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8031,7 +8031,7 @@ dependencies = [
 [[package]]
 name = "sqd-primitives"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/data.git?rev=48373fe#48373fe7c00581dbbd77abc816caaf7de243b768"
+source = "git+https://github.com/subsquid/data.git?rev=512290a9a575b5d580137b8cdc3b26ca7103bfca#512290a9a575b5d580137b8cdc3b26ca7103bfca"
 dependencies = [
  "serde",
 ]
@@ -8039,7 +8039,7 @@ dependencies = [
 [[package]]
 name = "sqd-query"
 version = "0.1.0"
-source = "git+https://github.com/subsquid/data.git?rev=48373fe#48373fe7c00581dbbd77abc816caaf7de243b768"
+source = "git+https://github.com/subsquid/data.git?rev=512290a9a575b5d580137b8cdc3b26ca7103bfca#512290a9a575b5d580137b8cdc3b26ca7103bfca"
 dependencies = [
  "anyhow",
  "arrow",
