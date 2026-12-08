@@ -359,6 +359,14 @@ mod tests {
     }
 
     #[test]
+    fn a_solana_query_may_select_cost_units() {
+        let query = parse(
+            r#"{"type": "solana", "fromBlock": 0, "fields": {"transaction": {"costUnits": true}}, "transactions": [{}]}"#,
+        );
+        assert_eq!(query.engine(), Engine::Legacy);
+    }
+
+    #[test]
     fn a_query_with_sets_is_bounded_like_any_other() {
         let refused = [
             (
