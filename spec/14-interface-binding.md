@@ -40,7 +40,9 @@ P-BUFFER-MAX; the window of a fixed stream, default P-BUFFER-DEFAULT, and the li
 an adaptive one), `adaptive` and `lazy_lease` (`true`/`false`/`1`/`0`, default from the
 operator config: P-ADAPTIVE-DEFAULT and P-LAZY-LEASE-DEFAULT), `max_chunks` (int ≥ 1, clamped to
 P-MAX-CHUNKS-PER-STREAM), `timeout_quantile`, `retries` (currently ignored on public
-routes — GAP-8/OQ-1). Body (JSONC sketch; chain dialects add entity filters):
+routes — GAP-8/OQ-1). Header: `x-sqd-query-engine: dynamic` (optional, added in 0.17.3)
+sends the query to the dynamic engine; any other value → 400 (REQ-45). Body (JSONC sketch;
+chain dialects add entity filters):
 
 ```jsonc
 {
