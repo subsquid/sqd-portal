@@ -157,7 +157,9 @@ advances and the same request later succeeds (ADR-014).
 whose timestamp is greater than or equal to it; a timestamp before available history
 returns the first available block, while one after the data frontier returns HTTP 204
 after at least P-NO-DATA-DELAY; overload returns the same status, code, and retry hint
-as streams.
+as streams. Where a dataset configures a timestamp model, "timestamp" below the model's end
+block means the model time floored to the second, which is non-decreasing in the block
+number; the recorded timestamps are used from the end block on.
 
 **REQ-14 — Operator introspection.** [MAY]
 The Portal MAY expose operator-facing state (network status, per-dataset worker ranges,

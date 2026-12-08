@@ -704,6 +704,9 @@ pub struct DatasetConfigModel {
     pub sqd_network: Option<DatasetRef>,
     pub real_time: Option<RealTimeConfig>,
     pub kind: Option<String>,
+    /// Name of a built-in timestamp model (see `crate::timestamp_model`) that answers
+    /// timestamp lookups below the model's end block instead of the recorded timestamps.
+    pub timestamp_model: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
