@@ -16,13 +16,14 @@ use crate::{
     hotblocks::{HeadMode, HotblocksErr, HotblocksHandle, Status},
     network::NetworkClient,
     openapi::BlockNumberResponse,
+    timestamp_model::TimestampModel,
     types::{
         coded_response, error_response, Compression, DatasetId, Engine, ErrorCode, ErrorResponse,
         ParsedQuery, RequestError, StreamRequest,
     },
     utils::{
         conversion::collect_to_string,
-        internal_query::{build_blocknumber_query, find_block_in_chunk},
+        internal_query::{build_blocknumber_query, find_block_in_chunk, first_block_number},
     },
 };
 
@@ -31,6 +32,11 @@ use super::stream::{DataSource, DATA_SOURCE_HEADER};
 /// Block at Timestamp
 ///
 /// Returns the first block whose timestamp is greater than or equal to the given value.
+///
+/// Where a dataset's recorded block timestamps are missing or not ordered by block over part
+/// of its history, that part may be answered from a model of the chain's block times instead.
+/// On Solana mainnet this covers the slots before 78,530,776 (May 2021); the answer can then
+/// differ from the block's own `timestamp` field.
 #[utoipa::path(
     get,
     path = "/datasets/{dataset}/timestamps/{timestamp}/block",
@@ -320,6 +326,27 @@ where
     })
 }
 
+/// Where an archive timestamp lookup is answered from.
+#[derive(Debug, PartialEq, Eq)]
+enum ArchiveLookup {
+    /// The dataset's timestamp model: the answer is the first block at or after `from_block`.
+    Modelled { from_block: u64 },
+    /// The recorded block timestamps, never below `min_block`.
+    Recorded { min_block: u64 },
+}
+
+fn plan_archive_lookup(model: Option<&TimestampModel>, ts_millis: u64) -> ArchiveLookup {
+    match model {
+        None => ArchiveLookup::Recorded { min_block: 0 },
+        Some(model) => match model.first_block_at_or_after(ts_millis) {
+            Some(from_block) => ArchiveLookup::Modelled { from_block },
+            None => ArchiveLookup::Recorded {
+                min_block: model.end_block(),
+            },
+        },
+    }
+}
+
 async fn get_archival_blocknumber_by_timestamp(
     ts_millis: u64,
     req: &RequestId,
@@ -329,14 +356,29 @@ async fn get_archival_blocknumber_by_timestamp(
     dataset: &DatasetConfig,
     dataset_id: &DatasetId,
 ) -> Result<u64, BlockNumberLookupError> {
-    let chunk = network
-        .find_chunk_by_timestamp(dataset_id, ts_millis)
-        .map_err(|_| {
-            BlockNumberLookupError::NotFound("No chunk found for timestamp".to_string())
-        })?;
+    let plan = plan_archive_lookup(dataset.timestamp_model, ts_millis);
+    let no_chunk = |_| BlockNumberLookupError::NotFound("No chunk found for timestamp".to_string());
+    let (from_block, last_block) = match plan {
+        ArchiveLookup::Modelled { from_block } => {
+            let chunk = network
+                .find_chunk(dataset_id, from_block)
+                .map_err(no_chunk)?;
+            (from_block, chunk.last_block)
+        }
+        ArchiveLookup::Recorded { min_block } => {
+            let mut chunk = network
+                .find_chunk_by_timestamp(dataset_id, ts_millis)
+                .map_err(no_chunk)?;
+            if chunk.last_block < min_block {
+                chunk = network
+                    .find_chunk(dataset_id, min_block)
+                    .map_err(no_chunk)?;
+            }
+            (chunk.first_block.max(min_block), chunk.last_block)
+        }
+    };
 
-    let Ok(pquery) = build_blocknumber_query(&dataset.kind, chunk.first_block, chunk.last_block)
-    else {
+    let Ok(pquery) = build_blocknumber_query(&dataset.kind, from_block, last_block) else {
         tracing::warn!("cannot build blocknumber query for {}", dataset_id);
         return Err(BlockNumberLookupError::Internal(format!(
             "Cannot build timestamp query for {dataset_id}"
@@ -371,7 +413,11 @@ async fn get_archival_blocknumber_by_timestamp(
         BlockNumberLookupError::Internal("stream processing error".to_string())
     })?;
 
-    find_block_in_chunk(ts_millis, &js).map_err(|e| {
+    match plan {
+        ArchiveLookup::Modelled { .. } => first_block_number(&js),
+        ArchiveLookup::Recorded { .. } => find_block_in_chunk(ts_millis, &js),
+    }
+    .map_err(|e| {
         tracing::warn!("cannot find blocknumber in chunk: {:?}", e);
         BlockNumberLookupError::NotFound("block not in chunk".to_string())
     })
@@ -624,6 +670,37 @@ mod tests {
     use crate::hotblocks::StatusData;
 
     use super::*;
+
+    #[test]
+    fn without_a_model_the_recorded_timestamps_answer_everything() {
+        assert_eq!(
+            plan_archive_lookup(None, 1_600_000_000_000),
+            ArchiveLookup::Recorded { min_block: 0 }
+        );
+    }
+
+    #[test]
+    fn a_model_answers_below_its_end_block_and_bounds_the_recorded_lookup_above() {
+        // 500 ms per block from block 100 (t = 1000 s) to the end block 300 (t = 1100 s)
+        let model = TimestampModel::parse("100\t1000000\n300\t1100000\n").unwrap();
+        assert_eq!(
+            plan_archive_lookup(Some(&model), 1_050_000),
+            ArchiveLookup::Modelled { from_block: 200 }
+        );
+        assert_eq!(
+            plan_archive_lookup(Some(&model), 0),
+            ArchiveLookup::Modelled { from_block: 100 }
+        );
+        // block 299 is at 1099.5 s, floored to 1099 s: later timestamps go to the recorded ones
+        assert_eq!(
+            plan_archive_lookup(Some(&model), 1_099_000),
+            ArchiveLookup::Modelled { from_block: 298 }
+        );
+        assert_eq!(
+            plan_archive_lookup(Some(&model), 1_099_001),
+            ArchiveLookup::Recorded { min_block: 300 }
+        );
+    }
 
     /// A refusal the network layer already classified must reach the client intact.
     /// Flattening it into `Unavailable` dropped the 529 and the `Retry-After` that INV-26

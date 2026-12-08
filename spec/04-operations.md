@@ -112,6 +112,11 @@ greater than or equal to the request; a pre-history request therefore returns th
 available block, while a timestamp after the data frontier is the EMPTY outcome
 (INV-27; ADR-014) — the head advances and the same request later succeeds. Overload and
 error outcomes match OP-1 (REQ-13), including the ADR-011 code and hint on OVERLOADED.
+For a dataset with a configured timestamp model, a request that some block below the
+model's end block reaches (its model time floored to the second is at or after the
+request) is resolved by the model: the answer is the first available block at or after
+the first such block. Other requests use the recorded timestamps from the end block on
+(REQ-13).
 
 ## OP-6 — Dataset state read · OP-7 — Status read
 
