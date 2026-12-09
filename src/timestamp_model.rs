@@ -7,25 +7,31 @@
 //! used. Lookups compare whole seconds: a block's model time is floored to the second, as
 //! recorded timestamps are.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, io::Read, sync::LazyLock};
 
-/// `(name, knots)` of every built-in model. The knots are a TSV of `block<TAB>unix_ms`,
-/// sorted by block, with `#` comment lines.
-const BUILT_IN: &[(&str, &str)] = &[(
+/// `(name, knots)` of every built-in model. The knots are a gzipped TSV of
+/// `block<TAB>unix_ms`, sorted by block, with `#` comment lines; `zcat` shows it.
+const BUILT_IN: &[(&str, &[u8])] = &[(
     "solana-mainnet",
-    include_str!("../resources/timestamp-models/solana-mainnet.tsv"),
+    include_bytes!("../resources/timestamp-models/solana-mainnet.tsv.gz"),
 )];
 
 static MODELS: LazyLock<BTreeMap<&'static str, TimestampModel>> = LazyLock::new(|| {
     BUILT_IN
         .iter()
-        .map(|(name, tsv)| {
-            let model = TimestampModel::parse(tsv)
+        .map(|(name, gz)| {
+            let model = decode(gz)
                 .unwrap_or_else(|e| panic!("built-in timestamp model {name} is invalid: {e}"));
             (*name, model)
         })
         .collect()
 });
+
+fn decode(gz: &[u8]) -> anyhow::Result<TimestampModel> {
+    let mut tsv = String::new();
+    flate2::read::GzDecoder::new(gz).read_to_string(&mut tsv)?;
+    TimestampModel::parse(&tsv)
+}
 
 /// The built-in model with this name, if there is one.
 pub fn built_in(name: &str) -> Option<&'static TimestampModel> {
@@ -189,5 +195,24 @@ mod tests {
             assert!(m.end_block() > m.first_block());
         }
         assert!(built_in("no-such-model").is_none());
+    }
+
+    #[test]
+    fn solana_mainnet_model_joins_the_recorded_times_and_steps_over_the_halts() {
+        let m = built_in("solana-mainnet").unwrap();
+        assert_eq!(m.first_block(), 0);
+        // slot 78,530,776 is recorded at 2021-05-15 17:56:26 UTC
+        assert_eq!(m.end_block(), 78_530_776);
+        assert_eq!(m.millis_at(78_530_776), Some(1_621_101_386_000));
+        assert_eq!(m.first_block_at_or_after(1_621_101_386_000), None);
+        // 2020-12-04: last block before the halt at 13:44 UTC, restart at about 19:30 UTC
+        let (halt, restart) = (53_180_900, 53_180_905);
+        let gap = m.millis_at(restart).unwrap() - m.millis_at(halt).unwrap();
+        assert!((5 * 3_600_000..6 * 3_600_000).contains(&gap), "{gap}");
+        // 16:00 UTC that day falls inside the halt: the answer is the restart block
+        assert_eq!(m.first_block_at_or_after(1_607_097_600_000), Some(restart));
+        // 2020-05-27/28: about 13.5 hours
+        let gap = m.millis_at(13_334_480).unwrap() - m.millis_at(13_334_463).unwrap();
+        assert!((13 * 3_600_000..14 * 3_600_000).contains(&gap), "{gap}");
     }
 }
