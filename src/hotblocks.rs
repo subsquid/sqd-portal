@@ -2,13 +2,14 @@ use std::{collections::BTreeMap, time::Duration};
 
 use sqd_primitives::BlockNumber;
 
-use crate::{config::Config, metrics::HotblocksRequestOutcome, types::Engine};
+use crate::{
+    config::Config,
+    metrics::HotblocksRequestOutcome,
+    types::{Engine, QUERY_ENGINE_HEADER},
+};
 
 /// P-HOTBLOCKS-CONNECT-TIMEOUT.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Names the engine a query needs. Absent means the legacy one (REQ-45).
-const QUERY_ENGINE_HEADER: &str = "x-sqd-query-engine";
 
 pub struct HotblocksHandle {
     pub client: reqwest::Client,

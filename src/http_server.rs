@@ -49,8 +49,8 @@ use crate::{
     network::{NetworkClient, NoWorker, NotReady},
     types::{
         coded_response, error_body_response, error_response, AdaptiveParams, ChunkId, DatasetId,
-        ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
-        RETRY_AFTER_FLOOR,
+        Engine, ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
+        QUERY_ENGINE_HEADER, RETRY_AFTER_FLOOR,
     },
     utils::logging,
 };
@@ -1340,6 +1340,18 @@ fn determine_compression_format(headers: &HeaderMap) -> Compression {
     Compression::Gzip
 }
 
+/// Reads the client `x-sqd-query-engine` header (IB-3). A temporary opt-in: only the
+/// first value is read.
+fn forces_dynamic_engine(headers: &HeaderMap) -> Result<bool, RequestError> {
+    match headers.get(QUERY_ENGINE_HEADER) {
+        None => Ok(false),
+        Some(value) if value == "dynamic" => Ok(true),
+        Some(_) => Err(RequestError::BadRequest(format!(
+            "{QUERY_ENGINE_HEADER} must be \"dynamic\""
+        ))),
+    }
+}
+
 #[async_trait]
 impl<S> FromRequest<S> for ParsedQuery
 where
@@ -1353,6 +1365,9 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
+        let force_dynamic =
+            forces_dynamic_engine(req.headers()).map_err(IntoResponse::into_response)?;
+
         let body: String = req
             .with_limited_body()
             .extract()
@@ -1363,8 +1378,14 @@ where
             return Err(RequestError::BadRequest("Query is too large".to_string()).into_response());
         }
 
-        ParsedQuery::try_from(body)
-            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())
+        let mut query = ParsedQuery::try_from(body)
+            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())?;
+
+        if force_dynamic {
+            query.force_dynamic();
+        }
+
+        Ok(query)
     }
 }
 
@@ -1631,6 +1652,46 @@ mod tests {
         config.streams.window.initial_slots = 10;
         config.streams.window.max_slots = 400;
         config
+    }
+
+    async fn extract_query(engine_headers: &[&str]) -> Result<ParsedQuery, Response> {
+        let config = Arc::new(config_with_adaptive(false));
+        let mut request = Request::builder().extension(config);
+        for value in engine_headers {
+            request = request.header(QUERY_ENGINE_HEADER, *value);
+        }
+        let body = Body::from(r#"{"type": "evm", "fromBlock": 100}"#);
+
+        ParsedQuery::from_request(request.body(body).unwrap(), &()).await
+    }
+
+    #[tokio::test]
+    async fn the_engine_header_forces_the_dynamic_engine() {
+        let default = extract_query(&[]).await.unwrap();
+        assert_eq!(default.engine(), Engine::Legacy);
+
+        let forced = extract_query(&["dynamic"]).await.unwrap();
+        assert_eq!(forced.engine(), Engine::Dynamic);
+    }
+
+    /// IB-3: any other value gets the public 400 envelope.
+    #[tokio::test]
+    async fn a_bad_engine_header_is_refused_with_the_envelope() {
+        let refused: [&[&str]; 4] = [&["legacy"], &["Dynamic"], &[""], &["dynamic, legacy"]];
+
+        for headers in refused {
+            let response = extract_query(headers).await.unwrap_err();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{headers:?}");
+
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["type"], "invalid_request_error",
+                "{headers:?}"
+            );
+        }
     }
 
     fn window(

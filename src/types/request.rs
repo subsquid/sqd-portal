@@ -53,6 +53,7 @@ pub struct ParsedQuery {
     without_parent_hash: Option<String>,
     parsed: Parsed,
     last_block_cap: Option<u64>,
+    forced_dynamic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,10 @@ pub enum Engine {
     Legacy,
     Dynamic,
 }
+
+/// Names the engine of a query, on a client request and on a real-time request.
+/// Absent means the engine the query needs (REQ-45).
+pub const QUERY_ENGINE_HEADER: &str = "x-sqd-query-engine";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -83,6 +88,7 @@ impl ParsedQuery {
                 without_parent_hash: None,
                 parsed: Parsed::WithSets(query),
                 last_block_cap: None,
+                forced_dynamic: false,
             });
         }
 
@@ -93,14 +99,25 @@ impl ParsedQuery {
             without_parent_hash: None,
             parsed: Parsed::Legacy(query),
             last_block_cap: None,
+            forced_dynamic: false,
         })
     }
 
     pub fn engine(&self) -> Engine {
+        if self.forced_dynamic {
+            return Engine::Dynamic;
+        }
+
         match self.parsed {
             Parsed::Legacy(_) => Engine::Legacy,
             Parsed::WithSets(_) => Engine::Dynamic,
         }
+    }
+
+    /// Sends a query without sets to the dynamic engine too. The legacy parser still
+    /// validates it, so traceless routing keeps working (REQ-45).
+    pub fn force_dynamic(&mut self) {
+        self.forced_dynamic = true;
     }
 
     pub fn first_block(&self) -> u64 {
@@ -355,6 +372,17 @@ mod tests {
         let query = parse(json);
 
         assert_eq!(query.engine(), Engine::Legacy);
+        assert_eq!(query.to_string(), json);
+    }
+
+    #[test]
+    fn a_forced_query_without_sets_runs_on_the_dynamic_engine_unchanged() {
+        let json = r#"{"type": "evm", "fromBlock": 100, "logs": [{}]}"#;
+        let mut query = parse(json);
+        query.force_dynamic();
+
+        assert_eq!(query.engine(), Engine::Dynamic);
+        assert!(query.is_traceless());
         assert_eq!(query.to_string(), json);
     }
 
