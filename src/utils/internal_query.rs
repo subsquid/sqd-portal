@@ -50,11 +50,19 @@ pub fn find_block_in_chunk(ts_millis: u64, js: &str) -> Result<u64, anyhow::Erro
 ///
 /// `js` must be JSON Lines with `header.number` in every row, as for [`find_block_in_chunk`].
 pub fn first_block_number(js: &str) -> Result<u64, anyhow::Error> {
+    #[derive(Deserialize)]
+    struct Row {
+        header: NumberOnly,
+    }
+    #[derive(Deserialize)]
+    struct NumberOnly {
+        number: u64,
+    }
     let line = js
         .lines()
         .find(|line| !line.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("no blocks in range"))?;
-    Ok(serde_json::from_str::<BlockSummary>(line)?.header.number)
+    Ok(serde_json::from_str::<Row>(line)?.header.number)
 }
 
 /// Build the minimal SQD stream query needed for timestamp-to-block lookup.
@@ -115,6 +123,14 @@ mod tests {
         let js = format!("{}\n{}\n", block(105, 1), block(107, 2));
         assert_eq!(first_block_number(&js).unwrap(), 105);
         assert!(first_block_number("").is_err());
+    }
+
+    #[test]
+    fn first_block_number_needs_no_timestamp() {
+        let null_ts = r#"{"header":{"number":42,"timestamp":null}}"#;
+        let no_ts = r#"{"header":{"number":43}}"#;
+        assert_eq!(first_block_number(null_ts).unwrap(), 42);
+        assert_eq!(first_block_number(no_ts).unwrap(), 43);
     }
 
     #[test]

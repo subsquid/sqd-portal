@@ -18,8 +18,8 @@ use crate::{
     openapi::BlockNumberResponse,
     timestamp_model::TimestampModel,
     types::{
-        coded_response, error_response, Compression, DatasetId, Engine, ErrorCode, ErrorResponse,
-        ParsedQuery, RequestError, StreamRequest,
+        coded_response, error_response, Compression, DataChunk, DatasetId, Engine, ErrorCode,
+        ErrorResponse, ParsedQuery, RequestError, StreamRequest,
     },
     utils::{
         conversion::collect_to_string,
@@ -347,6 +347,24 @@ fn plan_archive_lookup(model: Option<&TimestampModel>, ts_millis: u64) -> Archiv
     }
 }
 
+/// The block range `[from, last]` of the chunk holding the first available block at or after
+/// `block`: clamped to the archive's first block, and crossing a gap between chunks where the
+/// assignment allows it (a legacy assignment resolves a block in a gap to the preceding chunk,
+/// and cannot step past it). `None` when no chunk holds such a block.
+fn range_from<E>(
+    block: u64,
+    first_existing: Option<u64>,
+    find_chunk: impl Fn(u64) -> Result<DataChunk, E>,
+    next_chunk: impl Fn(&DataChunk) -> Option<DataChunk>,
+) -> Option<(u64, u64)> {
+    let block = block.max(first_existing.unwrap_or(0));
+    let mut chunk = find_chunk(block).ok()?;
+    if chunk.last_block < block {
+        chunk = next_chunk(&chunk)?;
+    }
+    Some((chunk.first_block.max(block), chunk.last_block))
+}
+
 async fn get_archival_blocknumber_by_timestamp(
     ts_millis: u64,
     req: &RequestId,
@@ -357,24 +375,27 @@ async fn get_archival_blocknumber_by_timestamp(
     dataset_id: &DatasetId,
 ) -> Result<u64, BlockNumberLookupError> {
     let plan = plan_archive_lookup(dataset.timestamp_model, ts_millis);
-    let no_chunk = |_| BlockNumberLookupError::NotFound("No chunk found for timestamp".to_string());
+    let no_chunk = || BlockNumberLookupError::NotFound("No chunk found for timestamp".to_string());
+    let range_from_block = |block| {
+        range_from(
+            block,
+            network.first_existing_block(dataset_id),
+            |b| network.find_chunk(dataset_id, b),
+            |c| network.next_chunk(dataset_id, c),
+        )
+        .ok_or_else(no_chunk)
+    };
     let (from_block, last_block) = match plan {
-        ArchiveLookup::Modelled { from_block } => {
-            let chunk = network
-                .find_chunk(dataset_id, from_block)
-                .map_err(no_chunk)?;
-            (from_block, chunk.last_block)
-        }
+        ArchiveLookup::Modelled { from_block } => range_from_block(from_block)?,
         ArchiveLookup::Recorded { min_block } => {
-            let mut chunk = network
+            let chunk = network
                 .find_chunk_by_timestamp(dataset_id, ts_millis)
-                .map_err(no_chunk)?;
+                .map_err(|_| no_chunk())?;
             if chunk.last_block < min_block {
-                chunk = network
-                    .find_chunk(dataset_id, min_block)
-                    .map_err(no_chunk)?;
+                range_from_block(min_block)?
+            } else {
+                (chunk.first_block.max(min_block), chunk.last_block)
             }
-            (chunk.first_block.max(min_block), chunk.last_block)
         }
     };
 
@@ -670,6 +691,70 @@ mod tests {
     use crate::hotblocks::StatusData;
 
     use super::*;
+
+    fn chunk(first: u64, last: u64) -> DataChunk {
+        format!("0000000000/{first:010}-{last:010}-aaaaa")
+            .parse()
+            .unwrap()
+    }
+
+    /// Chunks 100-199 and 300-399; `legacy` resolves a block in the gap backward, as the
+    /// legacy assignment does, and cannot step to the next chunk.
+    fn range_in_gapped(
+        block: u64,
+        first_existing: Option<u64>,
+        legacy: bool,
+    ) -> Option<(u64, u64)> {
+        let chunks = [chunk(100, 199), chunk(300, 399)];
+        range_from(
+            block,
+            first_existing,
+            |b| -> Result<DataChunk, ()> {
+                if b < 100 {
+                    return Err(());
+                }
+                let i = if legacy {
+                    chunks.iter().rposition(|c| c.first_block <= b)
+                } else {
+                    chunks.iter().position(|c| c.last_block >= b)
+                };
+                i.map(|i| chunks[i]).ok_or(())
+            },
+            |c| {
+                if legacy {
+                    None
+                } else {
+                    chunks
+                        .iter()
+                        .find(|n| n.first_block > c.last_block)
+                        .cloned()
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn a_modelled_block_inside_a_chunk_reads_from_that_block() {
+        assert_eq!(range_in_gapped(150, Some(100), false), Some((150, 199)));
+        assert_eq!(range_in_gapped(150, Some(100), true), Some((150, 199)));
+    }
+
+    #[test]
+    fn a_modelled_block_before_the_archive_starts_at_its_first_block() {
+        assert_eq!(range_in_gapped(0, Some(100), false), Some((100, 199)));
+    }
+
+    #[test]
+    fn a_modelled_block_in_a_gap_reads_the_next_chunk_or_misses() {
+        assert_eq!(range_in_gapped(250, Some(100), false), Some((300, 399)));
+        // a legacy assignment cannot step past the chunk before the gap: a miss, not 250-199
+        assert_eq!(range_in_gapped(250, Some(100), true), None);
+    }
+
+    #[test]
+    fn a_modelled_block_after_the_last_chunk_misses() {
+        assert_eq!(range_in_gapped(400, Some(100), false), None);
+    }
 
     #[test]
     fn without_a_model_the_recorded_timestamps_answer_everything() {
