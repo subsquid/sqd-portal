@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, RealTimeConfig, ServeMode},
+    timestamp_model::{self, TimestampModel},
     types::{DatasetId, DatasetRef},
     utils::RwLock,
 };
@@ -28,6 +29,8 @@ pub struct DatasetConfig {
     pub hotblocks: Option<RealTimeConfig>,
     pub kind: String,
     pub metadata: serde_json::Value,
+    /// Answers timestamp lookups below its end block, when set.
+    pub timestamp_model: Option<&'static TimestampModel>,
 }
 
 type DatasetsMapping = BTreeMap<String, DatasetId>;
@@ -98,6 +101,23 @@ impl Datasets {
                 .or(metadata_kind)
                 .ok_or_else(|| anyhow::anyhow!("Unknown kind for dataset {default_name}"))?;
 
+            let timestamp_model = ds
+                .timestamp_model
+                .as_deref()
+                .map(|name| {
+                    timestamp_model::built_in(name).ok_or_else(|| {
+                        anyhow::anyhow!("Unknown timestamp model {name} for dataset {default_name}")
+                    })
+                })
+                .transpose()?;
+            // A model answers archive lookups only: real-time sources hold recent blocks, far
+            // above any model's end block.
+            if timestamp_model.is_some() && network_id.is_none() {
+                anyhow::bail!(
+                    "Dataset {default_name} sets timestamp_model but has no SQD Network archive"
+                );
+            }
+
             datasets.push(DatasetConfig {
                 default_name,
                 aliases: ds.aliases,
@@ -105,6 +125,7 @@ impl Datasets {
                 hotblocks: ds.real_time,
                 kind,
                 metadata: ds_metadata,
+                timestamp_model,
             });
         }
 
@@ -131,6 +152,7 @@ impl Datasets {
                         hotblocks: None,
                         kind,
                         metadata: ds_metadata,
+                        timestamp_model: None,
                     });
 
                     if let Entry::Vacant(entry) = id_to_default_name.entry(dataset_id) {
@@ -259,9 +281,69 @@ mod tests {
                 && self.network_id == other.network_id
                 && self.kind == other.kind
                 && self.metadata == other.metadata
+                && self.timestamp_model == other.timestamp_model
         }
     }
     impl Eq for DatasetConfig {}
+
+    fn parse_one(dataset: serde_json::Value) -> anyhow::Result<Datasets> {
+        let config = serde_json::from_value::<Config>(serde_json::json!({
+            "hostname": "http://localhost:8000",
+            "sqd_network": { "datasets": "file://datasets.yaml", "serve": "manual" },
+            "datasets": { "solana-mainnet": dataset },
+        }))
+        .unwrap();
+        Datasets::parse(&config, BTreeMap::new(), BTreeMap::new())
+    }
+
+    #[test]
+    fn timestamp_model_needs_an_archive() {
+        let err = parse_one(serde_json::json!({
+            "kind": "solana",
+            "timestamp_model": "solana-mainnet",
+            "real_time": { "url": "http://localhost:8080" },
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("has no SQD Network archive"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn timestamp_model_resolves_to_the_built_in_model() {
+        let datasets = parse_one(serde_json::json!({
+            "kind": "solana",
+            "timestamp_model": "solana-mainnet",
+            "sqd_network": { "dataset_id": "s3://solana-mainnet" },
+        }))
+        .unwrap();
+        let model = datasets.get("solana-mainnet").unwrap().timestamp_model;
+        assert_eq!(model, timestamp_model::built_in("solana-mainnet"));
+        assert!(model.is_some());
+    }
+
+    #[test]
+    fn timestamp_model_is_off_by_default() {
+        let datasets = parse_one(serde_json::json!({ "kind": "solana" })).unwrap();
+        assert!(datasets
+            .get("solana-mainnet")
+            .unwrap()
+            .timestamp_model
+            .is_none());
+    }
+
+    #[test]
+    fn unknown_timestamp_model_is_a_config_error() {
+        let err = parse_one(serde_json::json!({ "kind": "solana", "timestamp_model": "nope" }))
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("Unknown timestamp model nope"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn test_datasets_config() {
@@ -359,6 +441,7 @@ mod tests {
                 network_id: Some(DatasetId::from_url("s3://solana-mainnet-2")),
                 kind: "solana".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
@@ -371,6 +454,7 @@ mod tests {
                 network_id: Some(DatasetId::from_url("s3://solana-mainnet")),
                 kind: "solana".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
@@ -383,6 +467,7 @@ mod tests {
                 network_id: Some(DatasetId::from_url("s3://ethereum-mainnet-1")),
                 kind: "evm".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
@@ -395,6 +480,7 @@ mod tests {
                 network_id: None,
                 kind: "solana".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
@@ -407,6 +493,7 @@ mod tests {
                 network_id: Some(DatasetId::from_url("s3://solana-mainnet")),
                 kind: "solana".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
@@ -419,6 +506,7 @@ mod tests {
                 network_id: None,
                 kind: "empty".to_string(),
                 metadata: serde_json::Value::Null,
+                timestamp_model: None,
             }
         );
 
