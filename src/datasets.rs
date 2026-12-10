@@ -110,6 +110,13 @@ impl Datasets {
                     })
                 })
                 .transpose()?;
+            // A model answers archive lookups only: real-time sources hold recent blocks, far
+            // above any model's end block.
+            if timestamp_model.is_some() && network_id.is_none() {
+                anyhow::bail!(
+                    "Dataset {default_name} sets timestamp_model but has no SQD Network archive"
+                );
+            }
 
             datasets.push(DatasetConfig {
                 default_name,
@@ -290,10 +297,28 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_model_needs_an_archive() {
+        let err = parse_one(serde_json::json!({
+            "kind": "solana",
+            "timestamp_model": "solana-mainnet",
+            "real_time": { "url": "http://localhost:8080" },
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("has no SQD Network archive"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn timestamp_model_resolves_to_the_built_in_model() {
-        let datasets =
-            parse_one(serde_json::json!({ "kind": "solana", "timestamp_model": "solana-mainnet" }))
-                .unwrap();
+        let datasets = parse_one(serde_json::json!({
+            "kind": "solana",
+            "timestamp_model": "solana-mainnet",
+            "sqd_network": { "dataset_id": "s3://solana-mainnet" },
+        }))
+        .unwrap();
         let model = datasets.get("solana-mainnet").unwrap().timestamp_model;
         assert_eq!(model, timestamp_model::built_in("solana-mainnet"));
         assert!(model.is_some());

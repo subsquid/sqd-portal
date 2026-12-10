@@ -26,6 +26,8 @@ COPY Cargo.lock .
 COPY src ./src
 # openapi.rs / http_server.rs embed these with include_str!
 COPY docs ./docs
+# timestamp_model.rs embeds the built-in models with include_bytes!
+COPY resources/timestamp-models ./resources/timestamp-models
 
 RUN cargo build --release --workspace
 
