@@ -1378,14 +1378,13 @@ where
             return Err(RequestError::BadRequest("Query is too large".to_string()).into_response());
         }
 
-        let mut query = ParsedQuery::try_from(body)
-            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())?;
+        let parsed = if force_dynamic {
+            ParsedQuery::try_from_dynamic(body)
+        } else {
+            ParsedQuery::try_from(body)
+        };
 
-        if force_dynamic {
-            query.force_dynamic();
-        }
-
-        Ok(query)
+        parsed.map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())
     }
 }
 
@@ -1655,12 +1654,16 @@ mod tests {
     }
 
     async fn extract_query(engine_headers: &[&str]) -> Result<ParsedQuery, Response> {
+        extract_body(engine_headers, r#"{"type": "evm", "fromBlock": 100}"#).await
+    }
+
+    async fn extract_body(engine_headers: &[&str], body: &str) -> Result<ParsedQuery, Response> {
         let config = Arc::new(config_with_adaptive(false));
         let mut request = Request::builder().extension(config);
         for value in engine_headers {
             request = request.header(QUERY_ENGINE_HEADER, *value);
         }
-        let body = Body::from(r#"{"type": "evm", "fromBlock": 100}"#);
+        let body = Body::from(body.to_owned());
 
         ParsedQuery::from_request(request.body(body).unwrap(), &()).await
     }
@@ -1672,6 +1675,20 @@ mod tests {
 
         let forced = extract_query(&["dynamic"]).await.unwrap();
         assert_eq!(forced.engine(), Engine::Dynamic);
+    }
+
+    /// REQ-45: the legacy parser does not refuse a forced query.
+    #[tokio::test]
+    async fn the_engine_header_admits_a_field_only_the_dynamic_engine_knows() {
+        let body = r#"{"type": "solana", "fromBlock": 100,
+            "fields": {"transaction": {"dynamicOnlyField": true}}, "transactions": [{}]}"#;
+
+        let response = extract_body(&[], body).await.unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let forced = extract_body(&["dynamic"], body).await.unwrap();
+        assert_eq!(forced.engine(), Engine::Dynamic);
+        assert_eq!(forced.to_string(), body);
     }
 
     /// IB-3: any other value gets the public 400 envelope.

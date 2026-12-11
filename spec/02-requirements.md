@@ -95,8 +95,9 @@ Malformed requests are rejected with a BAD REQUEST and a human-readable reason, 
 any upstream work: unparsable or unknown-field query bodies; query bodies larger than
 P-QUERY-SIZE-LIMIT; more than P-QUERY-MAX-ITEMS item selections; an upper bound below
 the first block; zero-valued tuning parameters; a first block before the dataset's
-start. Unknown dataset aliases return NOT FOUND. A query that declares `sets` is checked
-per REQ-45 instead of for unknown fields.
+start. Unknown dataset aliases return NOT FOUND. A query that declares `sets`, or a query
+for the dynamic engine that the legacy parser cannot read, is checked per REQ-45 instead
+of for unknown fields.
 *Acceptance:* each listed violation returns HTTP 400 (404 for unknown dataset) with the
 ADR-011 error envelope and a stable code plus human-readable message, and no worker or
 real-time call is made.
@@ -364,25 +365,27 @@ delaying or failing data serving.
 **REQ-45 — Queries with sets run on the dynamic engine.** [MAY]
 A query that declares `sets` — named value sets too large for a list, which item filters
 refer to by name — is sent to workers on the dynamic engine. So is a query without sets
-that carries the `x-sqd-query-engine: dynamic` request header (IB-3); the legacy parser
-still validates it, and any other value of that header is refused as BAD-REQUEST. Every
-other query keeps the default engine. The legacy parser cannot read a query with sets, so
-the Portal checks only what it acts on and what REQ-7 bounds: the dialect tag is a string,
-`sets` is an object, the block range is ordered, the parent hash is a string, and item
-selections stay within P-QUERY-MAX-ITEMS. The body is otherwise forwarded unchanged and
+that carries the `x-sqd-query-engine: dynamic` request header (IB-3), and any other value
+of that header is refused as BAD-REQUEST. Every other query keeps the default engine. The
+legacy parser reads a query with the header when it can; when it cannot, for example for
+a field that only the dynamic engine knows, the query is checked like a query with sets.
+The legacy parser cannot read a query with sets, so the Portal checks only what it acts on
+and what REQ-7 bounds: the dialect tag is a string, `sets`, when present, is an object,
+the block range is ordered, the parent hash is a string, and item selections stay within
+P-QUERY-MAX-ITEMS. The body is otherwise forwarded unchanged and
 the engine validates the rest; its refusal reaches the client as BAD-REQUEST (DC-1). Every
 chunk after the first loses only the parent hash, so `sets` and each reference to them
 reach every worker. A real-time request carries the body unchanged; one on the dynamic
 engine names it in `x-sqd-query-engine: dynamic` (DC-4), and every other one sends no such
-header. A query with sets is never served from a traceless dataset: the Portal does not
-read it far enough to know that it needs no traces. Nothing routes by worker capability
-(GAP-40).
+header. A query that the legacy parser does not read is never served from a traceless
+dataset: the Portal does not read it far enough to know that it needs no traces. Nothing
+routes by worker capability (GAP-40).
 *Acceptance:* a query with sets reaches the first worker unchanged and later workers
 without its parent hash, each on the dynamic engine, and reaches the real-time source with
 `x-sqd-query-engine: dynamic`; a query without sets and without the request header keeps
 the default engine and sends no such header; with the request header it runs on the
-dynamic engine; a query with sets that breaks a REQ-7 bound is refused before any worker
-call.
+dynamic engine, also with a field that the legacy parser refuses; a query with sets that
+breaks a REQ-7 bound is refused before any worker call.
 
 ## Access control (50–57)
 

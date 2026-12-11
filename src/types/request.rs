@@ -82,14 +82,7 @@ pub enum Compression {
 impl ParsedQuery {
     pub fn try_from(str: String) -> anyhow::Result<Self> {
         if declares_sets(&str) {
-            let query = SetsQuery::parse(&str)?;
-            return Ok(Self {
-                raw: str,
-                without_parent_hash: None,
-                parsed: Parsed::WithSets(query),
-                last_block_cap: None,
-                forced_dynamic: false,
-            });
+            return Self::unread(str);
         }
 
         let query = Query::from_json_bytes(str.as_bytes())?;
@@ -98,6 +91,34 @@ impl ParsedQuery {
             raw: str,
             without_parent_hash: None,
             parsed: Parsed::Legacy(query),
+            last_block_cap: None,
+            forced_dynamic: false,
+        })
+    }
+
+    /// A query that the client sends to the dynamic engine (REQ-45). The legacy parser reads
+    /// it when it can, so traceless routing keeps working. A field that only the dynamic
+    /// engine knows does not make the Portal refuse the query: it gets the checks of a query
+    /// with sets, and the engine validates the rest.
+    pub fn try_from_dynamic(str: String) -> anyhow::Result<Self> {
+        let parsed = Self::try_from(str.clone());
+
+        let mut query = match parsed {
+            Ok(query) => query,
+            Err(_) => Self::unread(str)?,
+        };
+        query.forced_dynamic = true;
+
+        Ok(query)
+    }
+
+    /// A query that the legacy parser does not read.
+    fn unread(str: String) -> anyhow::Result<Self> {
+        let query = SetsQuery::parse(&str)?;
+        Ok(Self {
+            raw: str,
+            without_parent_hash: None,
+            parsed: Parsed::WithSets(query),
             last_block_cap: None,
             forced_dynamic: false,
         })
@@ -112,12 +133,6 @@ impl ParsedQuery {
             Parsed::Legacy(_) => Engine::Legacy,
             Parsed::WithSets(_) => Engine::Dynamic,
         }
-    }
-
-    /// Sends a query without sets to the dynamic engine too. The legacy parser still
-    /// validates it, so traceless routing keeps working (REQ-45).
-    pub fn force_dynamic(&mut self) {
-        self.forced_dynamic = true;
     }
 
     pub fn first_block(&self) -> u64 {
@@ -230,8 +245,9 @@ const NON_ITEM_KEYS: &[&str] = &[
 /// P-QUERY-MAX-ITEMS.
 const MAX_ITEMS: usize = 100;
 
-/// A query that declares `sets` (REQ-45). The legacy parser can't read one, so the portal
-/// checks what it acts on and what REQ-7 bounds, and the dynamic engine validates the rest.
+/// A query that the legacy parser can't read (REQ-45): one that declares `sets`, or a query
+/// for the dynamic engine with a field that only that engine knows. The portal checks what it
+/// acts on and what REQ-7 bounds, and the dynamic engine validates the rest.
 #[derive(Debug, Clone)]
 struct SetsQuery {
     fields: Map<String, Value>,
@@ -249,7 +265,7 @@ impl SetsQuery {
             "\"type\" must be a string"
         );
         ensure!(
-            fields.get("sets").is_some_and(Value::is_object),
+            fields.get("sets").is_none_or(Value::is_object),
             "\"sets\" must be an object"
         );
         let parent_hash_valid = fields
@@ -378,12 +394,59 @@ mod tests {
     #[test]
     fn a_forced_query_without_sets_runs_on_the_dynamic_engine_unchanged() {
         let json = r#"{"type": "evm", "fromBlock": 100, "logs": [{}]}"#;
-        let mut query = parse(json);
-        query.force_dynamic();
+        let query = ParsedQuery::try_from_dynamic(json.to_owned()).unwrap();
 
         assert_eq!(query.engine(), Engine::Dynamic);
         assert!(query.is_traceless());
         assert_eq!(query.to_string(), json);
+    }
+
+    const DYNAMIC_ONLY_FIELD: &str = r#"{
+        "type": "solana",
+        "fromBlock": 100,
+        "toBlock": 200,
+        "parentBlockHash": "abc",
+        "fields": {"transaction": {"dynamicOnlyField": true}},
+        "transactions": [{}]
+    }"#;
+
+    #[test]
+    fn a_forced_query_passes_with_a_field_only_the_dynamic_engine_knows() {
+        assert!(ParsedQuery::try_from(DYNAMIC_ONLY_FIELD.to_owned()).is_err());
+
+        let mut query = ParsedQuery::try_from_dynamic(DYNAMIC_ONLY_FIELD.to_owned()).unwrap();
+
+        assert_eq!(query.engine(), Engine::Dynamic);
+        assert_eq!(query.first_block(), 100);
+        assert_eq!(query.last_block(), Some(200));
+        assert!(!query.is_traceless());
+        assert_eq!(query.to_string(), DYNAMIC_ONLY_FIELD);
+
+        let mut expected = as_json(DYNAMIC_ONLY_FIELD);
+        expected.as_object_mut().unwrap().remove("parentBlockHash");
+        assert_eq!(as_json(&query.without_parent_hash()), expected);
+    }
+
+    #[test]
+    fn a_forced_query_is_bounded_like_a_query_with_sets() {
+        let refused = [
+            (
+                r#"{"type": "evm", "fromBlock": 9, "toBlock": 8}"#,
+                "toBlock",
+            ),
+            (r#"{"fromBlock": 0}"#, "type"),
+            (r#"{"type": "evm", "sets": []}"#, "sets"),
+        ];
+        for (json, named) in refused {
+            let error = ParsedQuery::try_from_dynamic(json.to_owned())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(named), "{json}: {error}");
+        }
+
+        let logs = vec![serde_json::json!({"dynamicOnlyFilter": 1}); MAX_ITEMS + 1];
+        let past_bound = serde_json::json!({"type": "evm", "logs": logs});
+        assert!(ParsedQuery::try_from_dynamic(past_bound.to_string()).is_err());
     }
 
     #[test]
