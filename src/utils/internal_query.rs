@@ -19,7 +19,11 @@ struct SummaryHeader {
 /// The dataset kind sets the unit: EVM, Solana and Bitcoin headers have seconds, Substrate,
 /// Tron and Hyperliquid headers have milliseconds. The two ranges do not overlap for any
 /// date after 1973.
-const MILLIS_THRESHOLD: u64 = 100_000_000_000;
+///
+/// The timestamp lookup refuses a request at or above it for the same reason: requests are
+/// in seconds, and a value this large is the year 5138 in seconds but a date after 1973 in
+/// milliseconds. One constant keeps the two from disagreeing on which values are seconds.
+pub(crate) const MILLIS_THRESHOLD: u64 = 100_000_000_000;
 
 /// The header timestamp in Unix milliseconds, whatever unit the dataset kind uses.
 fn header_millis(timestamp: u64) -> u64 {

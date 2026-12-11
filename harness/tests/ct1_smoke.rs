@@ -1,9 +1,9 @@
 //! CT-1 smoke on a toy world — the Phase-0 exit criterion (spec/13 §build
 //! order). Boots every IB-7 stub (including a real p2p worker), runs the
 //! portal as a black box, streams over both serving sources, and checks every
-//! stream response against the structural validators (5 of 6; the error-envelope
-//! validator is not yet exercised) and the reference model, then audits gauges at
-//! quiescence (INV-30).
+//! stream response against the structural validators (5 of 6) and the reference
+//! model, checks the one refusal it provokes — a timestamp lookup in milliseconds —
+//! against the sixth (error-envelope), then audits gauges at quiescence (INV-30).
 
 use std::time::{Duration, Instant};
 
@@ -566,6 +566,18 @@ async fn check_timestamp_lookup(ctx: &Ctx) -> anyhow::Result<()> {
         "timestamp {seconds} resolved to {body}"
     );
 
+    // REQ-13 / OP-5: a millisecond time is refused naming the unit, before any lookup —
+    // no worker query, no real-time call.
+    let calls = |ctx: &Ctx| {
+        (
+            ctx.hotblocks_ledger.entries().len(),
+            ctx.worker_ledgers
+                .iter()
+                .map(|l| l.entries().len())
+                .sum::<usize>(),
+        )
+    };
+    let before = calls(ctx);
     let millis = seconds * 1000;
     let refused = lookup(millis).await?;
     let verdict = harness::validators::validate_error(&refused);
@@ -576,9 +588,21 @@ async fn check_timestamp_lookup(ctx: &Ctx) -> anyhow::Result<()> {
     );
     let body: serde_json::Value = serde_json::from_slice(&refused.body)?;
     ensure!(
-        refused.status == 404 && body["error"]["code"] == "not_found",
+        refused.status == 400
+            && body["error"]["code"] == "malformed_request"
+            && body["error"]["param"] == "timestamp",
         "timestamp {millis}: {} {body}",
         refused.status
+    );
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    ensure!(
+        message.contains("milliseconds") && message.contains(&format!("did you mean {seconds}?")),
+        "timestamp {millis}: the message must name the unit and the value in seconds: {message}"
+    );
+    ensure!(
+        calls(ctx) == before,
+        "timestamp {millis}: the refusal reached an upstream: {before:?} -> {:?}",
+        calls(ctx)
     );
     Ok(())
 }

@@ -23,7 +23,9 @@ use crate::{
     },
     utils::{
         conversion::collect_to_string,
-        internal_query::{build_blocknumber_query, find_block_in_chunk, first_block_number},
+        internal_query::{
+            build_blocknumber_query, find_block_in_chunk, first_block_number, MILLIS_THRESHOLD,
+        },
     },
 };
 
@@ -42,12 +44,16 @@ use super::stream::{DataSource, DATA_SOURCE_HEADER};
     path = "/datasets/{dataset}/timestamps/{timestamp}/block",
     params(
         ("dataset" = String, Path, description = "Dataset name"),
-        ("timestamp" = u64, Path, description = "Timestamp in seconds"),
+        ("timestamp" = u64, Path, description = "Unix timestamp in seconds. A value of 10^11 or more \
+is not seconds (it reads as milliseconds or a finer unit) and is refused with 400"),
     ),
     responses(
         (status = 200, description = "Block number resolved", body = BlockNumberResponse),
         (status = 400, description = "\
-Unparseable `timestamp` path segment — or the real-time source refused the query the Portal \
+Unparseable `timestamp` path segment; a `timestamp` that is not in Unix seconds — 10^11 or \
+more, such as a time in milliseconds — which names `timestamp` in `error.param` and the unit \
+it appears to be in, with the value in seconds, in `error.message`; or the real-time source \
+refused the query the Portal \
 generated on the client's behalf, which is classified by upstream status like any other \
 (ADR-011). The request itself carries only a dataset name and an integer, so a 400 here is \
 not necessarily the caller's to fix; read `error.message`.", body = ErrorResponse),
@@ -128,7 +134,8 @@ pub enum BlockNumberLookupError {
     /// read budget is already spent, and DC-4 bars a second attempt precisely so a stalled
     /// upstream cannot push past the client's deadline (REQ-22).
     UpstreamIncomplete(String),
-    /// A refusal the network layer already classified, carried whole. Flattening it into
+    /// A refusal already classified — by the network layer, or by the request's own
+    /// validation ([`request_millis`]) — carried whole. Flattening it into
     /// [`Self::Unavailable`] lost the 529 and the `Retry-After` that an overload refusal
     /// owes the client (INV-26), and reported congestion as an upstream fault.
     Refused(RequestError),
@@ -216,6 +223,41 @@ impl BlockNumberLookupError {
     }
 }
 
+/// The units [`request_millis`] recognises in a value too large for seconds, finest last.
+const FINER_UNITS: [(&str, u64); 3] = [
+    ("milliseconds", 1_000),
+    ("microseconds", 1_000_000),
+    ("nanoseconds", 1_000_000_000),
+];
+
+// The finest unit brings every u64 below the threshold, so every refusal names a unit.
+const _: () = assert!(u64::MAX / FINER_UNITS[FINER_UNITS.len() - 1].1 < MILLIS_THRESHOLD);
+
+/// The requested time in Unix milliseconds, or a refusal if it is not in Unix seconds.
+///
+/// A value at or above [`MILLIS_THRESHOLD`] is the year 5138 or later in seconds; in practice
+/// it is a time in a finer unit, most often milliseconds. Looking it up could only miss, and
+/// the 404 would hide the mistake, so it is refused here, naming the unit it appears to be
+/// in and the value in seconds.
+fn request_millis(timestamp: u64) -> Result<u64, RequestError> {
+    if timestamp < MILLIS_THRESHOLD {
+        // Below the threshold, so this cannot overflow.
+        return Ok(timestamp * 1000);
+    }
+    let (unit, per_second) = FINER_UNITS
+        .into_iter()
+        .find(|(_, per_second)| timestamp / per_second < MILLIS_THRESHOLD)
+        .unwrap_or(FINER_UNITS[FINER_UNITS.len() - 1]);
+    Err(RequestError::InvalidParam {
+        param: "timestamp",
+        message: format!(
+            "timestamp must be in Unix seconds; {timestamp} looks like {unit} \
+             (did you mean {}?)",
+            timestamp / per_second
+        ),
+    })
+}
+
 /// Resolve the first block whose timestamp is greater than or equal to `timestamp`, in Unix seconds.
 ///
 /// Archive data is preferred when the dataset has an SQD Network mapping. If
@@ -230,12 +272,11 @@ pub async fn resolve(
     hotblocks: &HotblocksHandle,
     dataset: &DatasetConfig,
 ) -> Result<ResolvedBlockNumber, UnresolvedBlockNumber> {
-    let Some(ts_millis) = timestamp.checked_mul(1000) else {
-        return Err(UnresolvedBlockNumber {
-            error: BlockNumberLookupError::Internal("timestamp overflow".to_string()),
-            data_source: None,
-        });
-    };
+    // Before any lookup: a value in the wrong unit can only miss, and costs a round trip.
+    let ts_millis = request_millis(timestamp).map_err(|refusal| UnresolvedBlockNumber {
+        error: BlockNumberLookupError::Refused(refusal),
+        data_source: None,
+    })?;
 
     get_blocknumber_by_timestamp_inner(
         dataset.network_id.is_some(),
@@ -866,6 +907,77 @@ mod tests {
             let response = refusal(503, Some(hint)).await;
             assert_eq!(response.headers()[header::RETRY_AFTER], hint);
         }
+    }
+
+    /// Requests are in Unix seconds: everything below 10^11 is converted, everything from
+    /// it up is refused. The bound is the header-normalization one, so the two agree.
+    #[test]
+    fn a_request_in_seconds_converts_up_to_the_millis_threshold() {
+        assert_eq!(MILLIS_THRESHOLD, 100_000_000_000);
+        assert_eq!(request_millis(0).unwrap(), 0);
+        assert_eq!(request_millis(1_711_049_430).unwrap(), 1_711_049_430_000);
+        assert_eq!(
+            request_millis(MILLIS_THRESHOLD - 1).unwrap(),
+            99_999_999_999_000
+        );
+        assert!(request_millis(MILLIS_THRESHOLD).is_err());
+        assert!(request_millis(u64::MAX).is_err());
+    }
+
+    /// The message names the unit the value appears to be in and the value in seconds,
+    /// so the caller can see the mistake and the fix at once.
+    #[test]
+    fn a_request_in_a_finer_unit_names_it() {
+        let refusal = |timestamp| match request_millis(timestamp) {
+            Err(RequestError::InvalidParam { param, message }) => (param, message),
+            other => panic!("{timestamp}: expected InvalidParam, got {other:?}"),
+        };
+
+        for (timestamp, unit, seconds) in [
+            (1_711_049_430_000, "milliseconds", 1_711_049_430),
+            (MILLIS_THRESHOLD, "milliseconds", 100_000_000),
+            (1_711_049_430_000_000, "microseconds", 1_711_049_430),
+            (1_711_049_430_000_000_000, "nanoseconds", 1_711_049_430),
+            (u64::MAX, "nanoseconds", u64::MAX / 1_000_000_000),
+        ] {
+            let (param, message) = refusal(timestamp);
+            assert_eq!(param, "timestamp");
+            assert_eq!(
+                message,
+                format!(
+                    "timestamp must be in Unix seconds; {timestamp} looks like {unit} \
+                     (did you mean {seconds}?)"
+                )
+            );
+        }
+    }
+
+    /// On the wire the refusal is a 400 `malformed_request` that names the parameter,
+    /// carried whole like any other classified refusal — with no layer to report, since
+    /// none was asked.
+    #[tokio::test]
+    async fn a_millisecond_request_answers_400_naming_the_parameter() {
+        let response =
+            BlockNumberLookupError::Refused(request_millis(1_711_049_430_000).unwrap_err())
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.extensions().get::<ErrorCode>().copied(),
+            Some(ErrorCode::MalformedRequest)
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["code"], "malformed_request");
+        assert_eq!(body["error"]["param"], "timestamp");
+        assert_eq!(
+            body["error"]["message"],
+            "Bad request: timestamp must be in Unix seconds; 1711049430000 looks like \
+             milliseconds (did you mean 1711049430?)"
+        );
     }
 
     /// IB-5 fixes a local upstream failure at 502. 503 read as "the Portal has no

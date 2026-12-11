@@ -105,7 +105,9 @@ dataset with aliases and capabilities (REQ-10).
 
 ## OP-5 — Timestamp resolve
 
-*Pre.* Alias resolution; timestamp parse. *Effect.* Archival lookup first (chunk
+*Pre.* Alias resolution; timestamp parse; a timestamp of 10¹¹ or more is not Unix
+seconds and is refused BAD-REQUEST naming the unit — **no serving-dependency call happens
+before this check** (REQ-13). *Effect.* Archival lookup first (chunk
 search + one bounded single-chunk query via DC-1); on archival miss, fall back to DC-4
 (status, then a bounded query). *Post.* The first available block whose timestamp is
 greater than or equal to the request; a pre-history request therefore returns the first

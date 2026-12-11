@@ -160,7 +160,12 @@ returns the first available block, while one after the data frontier returns HTT
 after at least P-NO-DATA-DELAY; overload returns the same status, code, and retry hint
 as streams. Where a dataset configures a timestamp model, "timestamp" below the model's end
 block means the model time floored to the second, which is non-decreasing in the block
-number; the recorded timestamps are used from the end block on.
+number; the recorded timestamps are used from the end block on. The request is in Unix
+seconds: a timestamp of 10¹¹ or more (the year 5138 in seconds, but 1973 in milliseconds)
+is refused BAD-REQUEST with `param` `timestamp` and a message naming the unit it appears
+to be in, before any lookup — a lookup could only miss, and its 404 would hide the
+caller's mistake. The bound is the one that tells a millisecond block header from a
+seconds one, so the two cannot disagree on which values are seconds.
 
 **REQ-14 — Operator introspection.** [MAY]
 The Portal MAY expose operator-facing state (network status, per-dataset worker ranges,
