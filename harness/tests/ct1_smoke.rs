@@ -475,6 +475,8 @@ async fn run_smoke(ctx: &Ctx, portal_proc: &mut PortalProcess) -> anyhow::Result
         &resp,
     )?;
 
+    check_timestamp_lookup(ctx).await?;
+
     // Ledger sanity: the happy-path stubs never fail, so the portal makes one
     // attempt per chunk (no retries induced). The ≤ 2 bound below is a smoke
     // check that also confirms the upstream ledgers saw the implied traffic; the
@@ -538,6 +540,46 @@ async fn run_smoke(ctx: &Ctx, portal_proc: &mut PortalProcess) -> anyhow::Result
         failures.join("\n  ")
     );
 
+    Ok(())
+}
+
+/// OP-5 on the real-time-only dataset: a time in Unix seconds resolves, and a time in
+/// milliseconds — the commonest unit mistake — is answered without a lookup.
+async fn check_timestamp_lookup(ctx: &Ctx) -> anyhow::Result<()> {
+    let (base, http, world) = (&ctx.base, &ctx.http, &ctx.world);
+    let lookup = |timestamp: u64| {
+        let url = format!("{base}/datasets/toy-rt/timestamps/{timestamp}/block");
+        async move { driver::get(http, &url).await }
+    };
+
+    let seconds = world.timestamp(10);
+    let resolved = lookup(seconds).await?;
+    ensure!(
+        resolved.status == 200,
+        "timestamp {seconds}: {} {}",
+        resolved.status,
+        String::from_utf8_lossy(&resolved.body)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&resolved.body)?;
+    ensure!(
+        body["block_number"].as_u64() == Some(10),
+        "timestamp {seconds} resolved to {body}"
+    );
+
+    let millis = seconds * 1000;
+    let refused = lookup(millis).await?;
+    let verdict = harness::validators::validate_error(&refused);
+    ensure!(
+        verdict.errors.is_empty(),
+        "timestamp {millis}: {:?}",
+        verdict.errors
+    );
+    let body: serde_json::Value = serde_json::from_slice(&refused.body)?;
+    ensure!(
+        refused.status == 404 && body["error"]["code"] == "not_found",
+        "timestamp {millis}: {} {body}",
+        refused.status
+    );
     Ok(())
 }
 
