@@ -69,7 +69,8 @@ source marker.
 block, optional last block, optional parent hash, field selection, item filters,
 include-all-blocks flag); *mode* (real-time | finalized); *tuning* (read-ahead size,
 chunk count limit — clamped per INV-11). Well-formed iff: body decodes with no unknown
-fields (a query that declares `sets` passes REQ-45's checks instead), size ≤
+fields (a query that declares `sets`, or a query for the dynamic engine that the legacy
+parser cannot read, passes REQ-45's checks instead), size ≤
 P-QUERY-SIZE-LIMIT, item selections ≤ P-QUERY-MAX-ITEMS, last ≥ first,
 first ≥ dataset start, tuning values non-zero.
 
