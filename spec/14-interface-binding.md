@@ -25,7 +25,7 @@ UUID). Stream responses are chunked `application/jsonl`, compressed:
 | OP-2 | `GET /datasets/{alias}/head` · `/finalized-head` · `/archival-head` | |
 | OP-3 | `GET /datasets/{alias}/metadata` (alias: `GET /datasets/{alias}` — undocumented, GAP-11) | `?expand[]=` |
 | OP-4 | `GET /datasets` | |
-| OP-5 | `GET /datasets/{alias}/timestamps/{ts}/block` | |
+| OP-5 | `GET /datasets/{alias}/timestamps/{ts}/block` | `{ts}` in Unix seconds; 10¹¹ or more answers 400 `malformed_request` with `param: "timestamp"` (REQ-13) |
 | OP-6 | `GET /datasets/{alias}/state` | internal |
 | OP-7 | `GET /status` | internal, unstable body |
 | OP-8 | `GET /ready` | 200 / 503 + reason |

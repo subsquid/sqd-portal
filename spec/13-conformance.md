@@ -12,9 +12,9 @@ which needs a clock the harness does not yet have (GAP-33).
 The **Phase-0 harness exists** (`harness/` crate: IB-7 stubs with ledgers — including
 a real p2p worker stub on the pinned transport rev — toy world, reference model, the six
 validators, client driver, quiescence-gated gauge audit; CT-1 smoke green — GAP-14
-closed 2026-07-17). CT-1 exercises only success paths, so validators 1–5 run on every
-response there; the 6th (error-envelope) is exercised by CT-2, the sole path by which it
-reads an error code.
+closed 2026-07-17). CT-1 exercises success paths, so validators 1–5 run on every
+response there; the 6th (error-envelope) is exercised by CT-2, and by CT-1 on its one
+refusal — a timestamp lookup in milliseconds.
 **CT-2 has started**: the worker stub is now a DC-1 fault injector (wrong-range both
 directions, bad signature, server-error and not-found verdicts) shared across workers so
 a fault lands wherever the portal routes, and `Fixture` boots the whole stub world for
@@ -236,7 +236,7 @@ chunk-boundary records FV-6 licenses.
 | REQ-9 | P | Non-ASCII id rejection regression; response echo e2e-tested by the smoke — which found the propagate layer attached to the empty router (dead); fixed 2026-07-17. Upstream propagation untested |
 | REQ-10, REQ-11 | P | Catalog listing + archival head (number and hash) asserted by the smoke |
 | REQ-12 | U | — |
-| REQ-13 | P | The ADR-011 envelope is integrated on the timestamp surface; a classified refusal reaches the client whole (529 with its hint, or 503 `no_workers`) rather than flattened, and a real-time refusal runs through the same upstream classifier the stream proxy uses, so a 429 stays an overload with its hint instead of surfacing as a 500. A local upstream failure answers 502 per IB-5; the beyond-frontier 404 remains (GAP-4) |
+| REQ-13 | P | The ADR-011 envelope is integrated on the timestamp surface; a classified refusal reaches the client whole (529 with its hint, or 503 `no_workers`) rather than flattened, and a real-time refusal runs through the same upstream classifier the stream proxy uses, so a 429 stays an overload with its hint instead of surfacing as a 500. A local upstream failure answers 502 per IB-5; the beyond-frontier 404 remains (GAP-4). The CT-1 smoke resolves a seconds timestamp on the real-time path and asserts that a millisecond one is refused 400 `malformed_request` with `param`, reaching neither a worker nor the real-time source |
 | REQ-14 | P | Internal-endpoint hiding tested |
 | REQ-15 | P | Plan extraction/rewrite units; no e2e |
 | REQ-20 | P | **Known-violated** — cap exhaustion is not exercised and current master misclassifies it (GAP-4); taxonomy target is GAP-16 |
