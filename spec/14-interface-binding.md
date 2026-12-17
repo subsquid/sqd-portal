@@ -207,12 +207,13 @@ grant.
 
 | Header | Value |
 |---|---|
-| `x-sqd-usage-state` | `within`, `over` or `unmetered`. "Slowed" means `over` |
+| `x-sqd-usage-state` | `within`, `over` or `unmetered`. "Slowed" means `over`, on a successful response whose source `x-sqd-usage-paced-sources` lists. The source is `x-sqd-data-source`, or `network` on a response that has none (the direct worker query and SQL). Error responses are never slowed |
 | `x-sqd-usage-limit-bytes` | the allowance, in wire bytes; omitted when uncapped |
 | `x-sqd-usage-used-bytes` | wire bytes used in the period, as of `x-sqd-usage-as-of`. It may exceed the limit while the state is `within` |
 | `x-sqd-usage-reset` | the end of the period, RFC 3339 |
 | `x-sqd-usage-floor-bytes-per-sec` | the floor rate an over-limit stream is slowed to; omitted when there is none |
 | `x-sqd-usage-as-of` | when the control plane last computed the usage, RFC 3339; omitted when it has not yet |
+| `x-sqd-usage-paced-sources` | the sources whose responses the rate of the grant slows, in the `x-sqd-data-source` spelling: `network`, or `network, real_time` with P-PACE-REAL-TIME. Omitted when the grant has no rate. Added in 0.17.7 |
 
 No status code is added; a slowed response is a 200 like any other (INV-17).
 

@@ -53,16 +53,18 @@ const USED_HEADER: &str = "x-sqd-usage-used-bytes";
 const RESET_HEADER: &str = "x-sqd-usage-reset";
 const FLOOR_HEADER: &str = "x-sqd-usage-floor-bytes-per-sec";
 const AS_OF_HEADER: &str = "x-sqd-usage-as-of";
+const PACED_SOURCES_HEADER: &str = "x-sqd-usage-paced-sources";
 
 /// The usage headers (IB-10), added in enforce only. Every one is exposed to
 /// browsers (IB-1).
-pub(crate) const USAGE_HEADERS: [&str; 6] = [
+pub(crate) const USAGE_HEADERS: [&str; 7] = [
     STATE_HEADER,
     LIMIT_HEADER,
     USED_HEADER,
     RESET_HEADER,
     FLOOR_HEADER,
     AS_OF_HEADER,
+    PACED_SOURCES_HEADER,
 ];
 
 /// What a paced network stream is admitted with (REQ-72, REQ-75): a request
@@ -117,7 +119,7 @@ impl Terms {
     pub(super) fn apply(self, response: Response) -> Response {
         let (mut parts, body) = response.into_parts();
         if self.mode == PacingMode::Enforce {
-            insert_headers(&mut parts.headers, &self.usage);
+            insert_headers(&mut parts.headers, &self.usage, self.pace_real_time);
         }
         // The stream routes stamp their source inside the gate; the routes that
         // do not are served by the network (ADR-018).
@@ -146,7 +148,7 @@ impl Terms {
     }
 }
 
-fn insert_headers(headers: &mut HeaderMap, usage: &UsageClaim) {
+fn insert_headers(headers: &mut HeaderMap, usage: &UsageClaim, pace_real_time: bool) {
     let mut insert = |name: &'static str, value: Option<String>| {
         if let Some(value) = value.and_then(|value| HeaderValue::try_from(value).ok()) {
             headers.insert(HeaderName::from_static(name), value);
@@ -161,6 +163,23 @@ fn insert_headers(headers: &mut HeaderMap, usage: &UsageClaim) {
         usage.floor_bytes_per_sec.map(|b| b.to_string()),
     );
     insert(AS_OF_HEADER, usage.as_of.and_then(rfc3339));
+    insert(
+        PACED_SOURCES_HEADER,
+        usage
+            .stream_bytes_per_sec
+            .map(|_| paced_sources(pace_real_time)),
+    );
+}
+
+/// The sources whose responses the rate of the grant slows, in the
+/// `x-sqd-data-source` spelling.
+fn paced_sources(pace_real_time: bool) -> String {
+    let network = DataSource::Network.as_str();
+    if !pace_real_time {
+        return network.to_owned();
+    }
+
+    format!("{network}, {}", DataSource::RealTime.as_str())
 }
 
 fn rfc3339(unix_secs: u64) -> Option<String> {
@@ -702,8 +721,8 @@ mod tests {
         }
     }
 
-    /// IB-10: in enforce, every header with a value, from the grant; none in
-    /// log_only.
+    /// IB-10: in enforce, every header with a value, from the grant and
+    /// P-PACE-REAL-TIME; none in log_only.
     #[test]
     fn the_usage_headers_are_the_grant_s_in_enforce_only() {
         let headers = |terms: Terms| {
@@ -728,11 +747,18 @@ mod tests {
                 pair(AS_OF_HEADER, "2027-01-15T07:43:20Z"),
                 pair(FLOOR_HEADER, "500000"),
                 pair(LIMIT_HEADER, "400000000000"),
+                pair(PACED_SOURCES_HEADER, "network"),
                 pair(RESET_HEADER, "2027-01-15T08:00:00Z"),
                 pair(STATE_HEADER, "over"),
                 pair(USED_HEADER, "7"),
             ]
         );
+        assert!(headers(terms(
+            PacingMode::Enforce,
+            true,
+            usage(UsageState::Over, Some(RATE))
+        ))
+        .contains(&pair(PACED_SOURCES_HEADER, "network, real_time")));
         let unmetered = UsageClaim {
             floor_bytes_per_sec: None,
             allowance_bytes: None,
