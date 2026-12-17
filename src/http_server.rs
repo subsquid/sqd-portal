@@ -70,7 +70,7 @@ use axum::body;
 ///
 /// Spelled out rather than `Any`, so a header added later is invisible until someone
 /// decides it is public — `x-internal-*` above all.
-const EXPOSED_HEADERS: [axum::http::HeaderName; 12] = [
+const EXPOSED_HEADERS: [axum::http::HeaderName; 13] = [
     header::RETRY_AFTER,
     logging::X_REQUEST_ID,
     axum::http::HeaderName::from_static(crate::endpoints::stream::DATA_SOURCE_HEADER),
@@ -84,6 +84,7 @@ const EXPOSED_HEADERS: [axum::http::HeaderName; 12] = [
     axum::http::HeaderName::from_static(crate::auth::USAGE_HEADERS[3]),
     axum::http::HeaderName::from_static(crate::auth::USAGE_HEADERS[4]),
     axum::http::HeaderName::from_static(crate::auth::USAGE_HEADERS[5]),
+    axum::http::HeaderName::from_static(crate::auth::USAGE_HEADERS[6]),
 ];
 
 fn cors_layer() -> CorsLayer {
@@ -1457,6 +1458,16 @@ const INTERNAL_HEADER_PREFIX: &str = "x-internal-";
 /// single ClusterIP, so this is the portal's only way to attribute a response to a pod.
 const HOTBLOCKS_INSTANCE_HEADER: &str = "x-internal-hotblocks-instance";
 
+/// Whether an upstream header stays out of the client response. The usage headers are
+/// the portal's alone: the gate adds only those with a value, so an upstream copy of an
+/// omitted one would survive it.
+fn is_dropped_upstream(key: &axum::http::HeaderName) -> bool {
+    let internal = key.as_str().starts_with(INTERNAL_HEADER_PREFIX);
+    let usage = crate::auth::USAGE_HEADERS.contains(&key.as_str());
+
+    internal || usage
+}
+
 /// Proxy a hotblocks response, rewriting error bodies into the portal's envelope: one
 /// stream endpoint is served by either data source and must not emit two body shapes.
 pub(crate) async fn forward_response(
@@ -1526,14 +1537,14 @@ pub(crate) async fn forward_response(
     let mut rewritten = error_body_response(public_status, error);
 
     // Keep upstream headers (retry-after, x-sqd-*), but not the replaced body's own, and
-    // never the internal ones — this path bypasses stream_response's filter.
+    // never the dropped ones — this path bypasses stream_response's filter.
     let out = rewritten.headers_mut();
     for (key, value) in headers.iter() {
         if key == header::CONTENT_TYPE
             || key == header::CONTENT_LENGTH
             || key == header::CONTENT_ENCODING
             || key == header::TRANSFER_ENCODING
-            || key.as_str().starts_with(INTERNAL_HEADER_PREFIX)
+            || is_dropped_upstream(key)
         {
             continue;
         }
@@ -1598,7 +1609,7 @@ async fn conflict_previous_blocks(response: &mut reqwest::Response) -> Option<Ve
 fn stream_response(response: reqwest::Response) -> axum::response::Response {
     let mut builder = Response::builder().status(response.status());
     for (key, value) in response.headers() {
-        if key.as_str().starts_with(INTERNAL_HEADER_PREFIX) {
+        if is_dropped_upstream(key) {
             continue;
         }
         builder = builder.header(key, value);
@@ -1854,6 +1865,7 @@ mod tests {
             "x-sqd-usage-reset",
             "x-sqd-usage-floor-bytes-per-sec",
             "x-sqd-usage-as-of",
+            "x-sqd-usage-paced-sources",
         ] {
             assert!(
                 exposed.contains(&name),
@@ -2098,6 +2110,7 @@ mod tests {
         let upstream = axum::http::Response::builder()
             .status(StatusCode::OK)
             .header(HOTBLOCKS_INSTANCE_HEADER, "hotblocks-db-0")
+            .header("x-sqd-usage-paced-sources", "network, real_time")
             .header("x-sqd-finalized-head-number", "42")
             .body(Vec::new())
             .unwrap();
@@ -2111,6 +2124,10 @@ mod tests {
                 .keys()
                 .any(|k| k.as_str().starts_with(INTERNAL_HEADER_PREFIX)),
             "internal headers must not reach clients: {headers:?}"
+        );
+        assert!(
+            headers.get("x-sqd-usage-paced-sources").is_none(),
+            "the usage headers are the portal's alone: {headers:?}"
         );
         assert_eq!(
             headers.get("x-sqd-finalized-head-number").unwrap(),
@@ -2126,6 +2143,7 @@ mod tests {
         let upstream = axum::http::Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(HOTBLOCKS_INSTANCE_HEADER, "hotblocks-db-0")
+            .header("x-sqd-usage-paced-sources", "network, real_time")
             .header(header::RETRY_AFTER, "5")
             .body(Vec::from("upstream is down"))
             .unwrap();
@@ -2139,6 +2157,10 @@ mod tests {
                 .keys()
                 .any(|k| k.as_str().starts_with(INTERNAL_HEADER_PREFIX)),
             "internal headers must not reach clients: {headers:?}"
+        );
+        assert!(
+            headers.get("x-sqd-usage-paced-sources").is_none(),
+            "the usage headers are the portal's alone: {headers:?}"
         );
         assert_eq!(
             headers.get(header::RETRY_AFTER).unwrap(),

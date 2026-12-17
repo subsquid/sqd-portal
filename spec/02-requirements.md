@@ -765,8 +765,8 @@ admitted on and unchanged while it streams, and readable by a browser (IB-1). Wi
 off or log_only, none of them appears.
 *Acceptance:* in enforce, a response on a version-2 grant whose usage claim was read carries
 each IB-10 header that has a value and omits the ones that have none; the CORS expose list
-names all six; in off and log_only, on a shadow portal, on a version-1 grant, and on a grant
-whose usage claim was read as absent, none appears.
+names every IB-10 header; in off and log_only, on a shadow portal, on a version-1 grant, and
+on a grant whose usage claim was read as absent, none appears.
 *Trace:* ADR-018.
 
 **REQ-74 — Pacing in shadow.** [MUST]

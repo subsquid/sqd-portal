@@ -33,13 +33,14 @@ const BAD_CLAIMS: &str = "portal_limit_bad_usage_claims_total";
 const BYTES: &str = "portal_limit_bytes_total";
 
 /// IB-10, in the order the binding lists them.
-const USAGE_HEADERS: [&str; 6] = [
+const USAGE_HEADERS: [&str; 7] = [
     "x-sqd-usage-state",
     "x-sqd-usage-limit-bytes",
     "x-sqd-usage-used-bytes",
     "x-sqd-usage-reset",
     "x-sqd-usage-floor-bytes-per-sec",
     "x-sqd-usage-as-of",
+    "x-sqd-usage-paced-sources",
 ];
 
 fn bearer(key_id: &str) -> String {
@@ -268,7 +269,7 @@ async fn enforce(fx: &mut Fixture) -> anyhow::Result<()> {
         "within: got {}",
         d.status
     );
-    let want = |values: [Option<&str>; 6]| -> Vec<(&'static str, Option<String>)> {
+    let want = |values: [Option<&str>; 7]| -> Vec<(&'static str, Option<String>)> {
         USAGE_HEADERS
             .iter()
             .zip(values)
@@ -284,6 +285,7 @@ async fn enforce(fx: &mut Fixture) -> anyhow::Result<()> {
                 Some("2100-01-01T00:00:00Z"),
                 Some("500000"),
                 Some("2099-12-31T23:46:40Z"),
+                Some("network"),
             ]),
         "IB-10: got {:?}",
         usage_headers(&d)
@@ -296,6 +298,7 @@ async fn enforce(fx: &mut Fixture) -> anyhow::Result<()> {
                 None,
                 Some("1000000"),
                 Some("2100-01-01T00:00:00Z"),
+                None,
                 None,
                 None,
             ]),
@@ -347,8 +350,9 @@ async fn enforce(fx: &mut Fixture) -> anyhow::Result<()> {
         rt.header("x-sqd-data-source")
     );
     ensure!(
-        rt.header("x-sqd-usage-state") == Some("within"),
-        "IB-10: real-time"
+        rt.header("x-sqd-usage-state") == Some("within")
+            && rt.header("x-sqd-usage-paced-sources") == Some("network"),
+        "IB-10: real-time, which P-PACE-REAL-TIME off leaves unpaced"
     );
     let before = fx.scrape().await?;
     let refused = driver::stream_as(
