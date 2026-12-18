@@ -1,6 +1,6 @@
 [package]
 name = "sqd-portal"
-version = "0.17.6"
+version = "0.17.7"
 edition = "2021"
 default-run = "sqd-portal"
 
